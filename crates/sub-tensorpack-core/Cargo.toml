@@ -1,0 +1,24 @@
+[package]
+name = "sub-tensorpack-core"
+description = "SubTensorPack: no_std + alloc GEMM-aligned lossless rANS, exponent-mantissa split, MX-native VQ, and multiplier-free KV tensor codec"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license-file.workspace = true
+repository.workspace = true
+authors.workspace = true
+readme = "../../README.md"
+keywords = ["tensor", "compression", "rans", "mxfp4", "no-std"]
+categories = ["algorithms", "compression", "science", "no-std"]
+
+[lib]
+path = "src/lib.rs"
+crate-type = ["lib"]
+
+[features]
+default = []
+std = []
+simd = []
+
+[dependencies]
+libm = "0.2"

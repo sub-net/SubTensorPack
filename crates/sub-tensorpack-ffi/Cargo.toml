@@ -1,0 +1,23 @@
+[package]
+name = "sub-tensorpack-ffi"
+description = "C99 FFI bindings (cdylib + staticlib + rlib) for SubTensorPack STN1 tensor codec"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license-file.workspace = true
+repository.workspace = true
+authors.workspace = true
+readme = "../../README.md"
+keywords = ["tensor", "compression", "rans", "mxfp4", "ffi"]
+categories = ["algorithms", "compression", "api-bindings"]
+
+[lib]
+name = "sub_tensorpack"
+crate-type = ["cdylib", "staticlib", "rlib"]
+
+[features]
+default = ["simd"]
+simd = ["sub-tensorpack-core/std", "sub-tensorpack-core/simd"]
+
+[dependencies]
+sub-tensorpack-core = { path = "../sub-tensorpack-core", features = ["std"] }

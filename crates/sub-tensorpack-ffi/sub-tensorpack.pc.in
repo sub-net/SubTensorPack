@@ -1,0 +1,12 @@
+prefix=@PREFIX@
+exec_prefix=${prefix}
+libdir=@LIBDIR@
+includedir=@INCLUDEDIR@
+
+Name: sub-tensorpack
+Description: SubTensorPack C99 STN1 tensor compression library
+URL: https://git.exil.es/algo/SubTensorPack
+Version: @VERSION@
+Libs: -L${libdir} -lsub_tensorpack
+Libs.private: -lpthread -ldl -lm
+Cflags: -I${includedir}

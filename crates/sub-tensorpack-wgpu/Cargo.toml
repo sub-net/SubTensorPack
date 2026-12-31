@@ -1,0 +1,21 @@
+[package]
+name = "sub-tensorpack-wgpu"
+description = "Portable wgpu WGSL GPU compute decode backend for SubTensorPack STN1 tensors"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license-file.workspace = true
+repository.workspace = true
+authors.workspace = true
+readme = "../../README.md"
+keywords = ["tensor", "compression", "rans", "wgpu", "wgsl"]
+categories = ["algorithms", "compression", "graphics", "science"]
+
+[dependencies]
+bytemuck = { version = "1.24", features = ["derive"] }
+sub-tensorpack-core = { version = "0.1.0", path = "../sub-tensorpack-core", default-features = false }
+wgpu = "24"
+
+[dev-dependencies]
+naga = { version = "24", features = ["wgsl-in"] }
+sub-tensorpack-core = { version = "0.1.0", path = "../sub-tensorpack-core", features = ["std"] }

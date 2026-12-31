@@ -1,0 +1,23 @@
+[package]
+name = "sub-tensorpack-wasm"
+description = "WebAssembly (wasm-bindgen) bindings for SubTensorPack STN1 inspection and tile decoding"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license-file.workspace = true
+repository.workspace = true
+authors.workspace = true
+readme = "../../README.md"
+keywords = ["tensor", "compression", "rans", "wasm", "webassembly"]
+categories = ["algorithms", "compression", "wasm"]
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[features]
+default = []
+simd = ["sub-tensorpack-core/simd"]
+
+[dependencies]
+sub-tensorpack-core = { path = "../sub-tensorpack-core", default-features = false }
+wasm-bindgen = "0.2"

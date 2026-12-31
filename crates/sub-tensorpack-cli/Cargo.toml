@@ -1,0 +1,25 @@
+[package]
+name = "sub-tensorpack-cli"
+description = "Command-line packer, unpacker, verifier, and benchmark tool for SubTensorPack STN1 tensors"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license-file.workspace = true
+repository.workspace = true
+authors.workspace = true
+readme = "../../README.md"
+keywords = ["tensor", "compression", "rans", "mxfp4", "cli"]
+categories = ["command-line-utilities", "compression", "science"]
+
+[[bin]]
+name = "sub-tensorpack"
+path = "src/main.rs"
+
+[features]
+default = ["simd"]
+simd = ["sub-tensorpack-core/simd"]
+gpu = ["dep:sub-tensorpack-wgpu"]
+
+[dependencies]
+sub-tensorpack-core = { path = "../sub-tensorpack-core", features = ["std"] }
+sub-tensorpack-wgpu = { version = "0.1.0", path = "../sub-tensorpack-wgpu", optional = true }
