@@ -7,8 +7,8 @@ use std::ptr;
 use std::slice;
 
 use sub_tensorpack_core::{
-    decode_tensor, decode_tile_into, encode_tensor, read_header, CodecMode, EncodeOptions,
-    TensorDtype, TensorSpec,
+    decode_tensor, decode_tile, encode_tensor, read_header, CodecMode, EncodeOptions, TensorDtype,
+    TensorSpec,
 };
 
 pub const SUB_TENSORPACK_OK: i32 = 0;
@@ -302,12 +302,17 @@ pub unsafe extern "C" fn sub_tensorpack_decode_tile_into(
     let res = catch_unwind(AssertUnwindSafe(|| {
         // SAFETY: caller provides live bytes, checked length and disjoint ranges above.
         let input = unsafe { slice::from_raw_parts(stn, stn_len) };
-        // SAFETY: caller provides live bytes, checked length and disjoint ranges above.
-        let output = unsafe { slice::from_raw_parts_mut(dst, dst_len) };
-        let written = decode_tile_into(input, tile_idx, output)?;
-        // SAFETY: checked aligned, disjoint slots are writable by caller contract.
+        // A C destination may contain uninitialized bytes. Do not construct
+        // a Rust slice over it, or modify it on a failed decode.
+        let tile = decode_tile(input, tile_idx)?;
+        if tile.len() > dst_len {
+            return Err(sub_tensorpack_core::TensorError::OutputTooSmall);
+        }
+        // SAFETY: caller provides writable disjoint storage. The checks above
+        // cover the byte count and out_written alignment. u8 has alignment 1.
         unsafe {
-            *out_written = written;
+            ptr::copy_nonoverlapping(tile.as_ptr(), dst, tile.len());
+            *out_written = tile.len();
         }
         Ok::<(), sub_tensorpack_core::TensorError>(())
     }));

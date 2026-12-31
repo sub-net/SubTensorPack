@@ -48,3 +48,17 @@ pub fn fast_turboquant_roundtrip(vec: &[f32], bits: u8, seed: u64) -> Result<Vec
         .map_err(|e| JsValue::from_str(&e.to_string()))?;
     Ok(out)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sub_tensorpack_core::{encode_tensor, TensorDtype, TensorSpec};
+    #[test]
+    fn wasm_edge_tile_has_no_full_tensor_capacity() {
+        let spec = TensorSpec::matrix(TensorDtype::Int8, 129, 129);
+        let encoded = encode_tensor(&spec, &[7; 129 * 129], &Default::default()).unwrap();
+        let tile = decode_tile_u8(&encoded, 8).unwrap();
+        assert_eq!(tile, [7]);
+        assert_eq!(tile.capacity(), 1);
+    }
+}
