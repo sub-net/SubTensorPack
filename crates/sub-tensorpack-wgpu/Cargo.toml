@@ -13,9 +13,9 @@ categories = ["algorithms", "compression", "graphics", "science"]
 
 [dependencies]
 bytemuck = { version = "1.24", features = ["derive"] }
-sub-tensorpack-core = { version = "0.1.0", path = "../sub-tensorpack-core", default-features = false }
+sub-tensorpack-core = { version = "0.2.0", path = "../sub-tensorpack-core", default-features = false }
 wgpu = "24"
 
 [dev-dependencies]
 naga = { version = "24", features = ["wgsl-in"] }
-sub-tensorpack-core = { version = "0.1.0", path = "../sub-tensorpack-core", features = ["std"] }
+sub-tensorpack-core = { version = "0.2.0", path = "../sub-tensorpack-core", features = ["std"] }
