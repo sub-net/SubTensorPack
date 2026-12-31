@@ -206,34 +206,7 @@ pub fn pack_mxcode_qblock(
             *label = i as u8;
         }
     } else {
-        let planes: [alloc::vec::Vec<f32>; 4] =
-            core::array::from_fn(|j| unique.iter().map(|&v| component(v, j)).collect());
-        let refs = planes.each_ref().map(|p| p.as_slice());
-        let mut nearest = alloc::vec![f32::MAX;n];
-        let mut dist = alloc::vec![0.;n];
-        let mut best = 0;
-        for i in 1..n {
-            if counts[i] > counts[best] {
-                best = i;
-            }
-        }
-        for (slot, word) in codebook.iter_mut().enumerate() {
-            *word = unique[best];
-            let center = core::array::from_fn(|j| planes[j][best]);
-            crate::simd::distances(&refs, center, &mut dist);
-            let mut max_score = -1.;
-            for i in 0..n {
-                if dist[i] < nearest[i] {
-                    nearest[i] = dist[i];
-                    labels[i] = slot as u8;
-                }
-                let score = nearest[i] * f32::from(counts[i]);
-                if score > max_score {
-                    max_score = score;
-                    best = i;
-                }
-            }
-        }
+        seed_codebook(&unique, &counts[..n], &mut codebook, &mut labels);
         // Exact bit matches take precedence over equal distances (+0/-0).
         // Reverse traversal preserves the first slot on repeated centroids.
         for (slot, &word) in codebook.iter().enumerate().rev() {
@@ -276,6 +249,42 @@ pub fn pack_mxcode_qblock(
     Ok(stride)
 }
 
+fn seed_codebook(unique: &[u16], counts: &[u16], codebook: &mut [u16; 256], labels: &mut [u8]) {
+    let n = unique.len();
+    let mut best = 0;
+    for i in 1..n {
+        if counts[i] > counts[best] {
+            best = i;
+        }
+    }
+    if crate::simd::seed_mx(unique, counts, codebook, labels, best, &E2M1_LUT) {
+        return;
+    }
+    let planes: [alloc::vec::Vec<f32>; 4] =
+        core::array::from_fn(|j| unique.iter().map(|&v| component(v, j)).collect());
+    let refs = planes.each_ref().map(|p| p.as_slice());
+    let mut nearest = alloc::vec![f32::MAX;n];
+    let mut dist = alloc::vec![0.;n];
+    let mut scores = alloc::vec![0u32; n];
+    for (slot, word) in codebook.iter_mut().enumerate() {
+        *word = unique[best];
+        let center = core::array::from_fn(|j| planes[j][best]);
+        crate::simd::distances(&refs, center, &mut dist);
+
+        for i in 0..n {
+            if dist[i] < nearest[i] {
+                nearest[i] = dist[i];
+                labels[i] = slot as u8;
+            }
+            // All scores are nonnegative and finite. Integer max over the
+            // bit patterns vectorizes without changing the first tie.
+            scores[i] = (nearest[i] * f32::from(counts[i])).to_bits();
+        }
+        let max = *scores.iter().max().unwrap();
+        best = scores.iter().position(|&s| s == max).unwrap();
+    }
+}
+
 /// Unpack one MXCode QBlock directly to native OCP MXFP4 (`e2m1x2` + UE8M0).
 ///
 /// Zero floating-point operations or intermediate BF16/FP32 buffers are used.
@@ -294,17 +303,13 @@ pub fn unpack_mxcode_qblock(
         return Err(TensorError::OutputTooSmall);
     }
 
-    let mut codebook = [0u16; MXCODE_CODEBOOK_LEN];
-    for (c, slot) in codebook.iter_mut().enumerate() {
-        *slot = u16::from_le_bytes([qblock[c * 2], qblock[c * 2 + 1]]);
-    }
-
     let idx_base = MXCODE_CODEBOOK_BYTES;
-    if !crate::simd::unpack_mx(&codebook, &qblock[idx_base..idx_base + rows * 32], out_data) {
+    let codebook: &[u8; MXCODE_CODEBOOK_BYTES] = qblock[..idx_base].try_into().unwrap();
+    if !crate::simd::unpack_mx(codebook, &qblock[idx_base..idx_base + rows * 32], out_data) {
         for r in 0..rows {
             for (slot, &dst_col) in MMA_T4_PERM.iter().enumerate() {
                 let ci = qblock[idx_base + r * 32 + slot] as usize;
-                let word = codebook[ci].to_le_bytes();
+                let word = &codebook[2 * ci..2 * ci + 2];
                 let dst = r * MXCODE_ROW_DATA_BYTES + (dst_col as usize) * 2;
                 out_data[dst] = word[0];
                 out_data[dst + 1] = word[1];

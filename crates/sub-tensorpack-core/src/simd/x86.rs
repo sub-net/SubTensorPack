@@ -1,53 +1,61 @@
 use core::arch::x86_64::*;
 
-pub(super) fn split(src: &[u8], hi: &mut [u8], lo: &mut [u8]) -> usize {
+pub(super) fn split<const BF16: bool>(src: &[u8], hi: &mut [u8], lo: &mut [u8]) -> usize {
     // SAFETY: parent verifies 2:1:1 lengths, mutable planes are disjoint.
     // ISA checks cover each kernel, SSE2 is a module prerequisite.
     unsafe {
         if available!("avx512bw") && available!("avx512f") && src.len() >= 64 {
-            split512(src, hi, lo)
+            split512::<BF16>(src, hi, lo)
         } else if available!("avx2") && src.len() >= 32 {
-            split256(src, hi, lo)
+            split256::<BF16>(src, hi, lo)
         } else {
-            split128(src, hi, lo)
+            split128::<BF16>(src, hi, lo)
         }
     }
 }
 
-pub(super) fn join(hi: &[u8], lo: &[u8], dst: &mut [u8]) -> usize {
+pub(super) fn join<const BF16: bool>(hi: &[u8], lo: &[u8], dst: &mut [u8]) -> usize {
     // SAFETY: feature checks and caller's length assertions cover all kernels.
     // Exclusive dst cannot overlap either input.
     unsafe {
         if available!("avx512bw") && available!("avx512f") && hi.len() >= 32 {
-            join512(hi, lo, dst)
+            join512::<BF16>(hi, lo, dst)
         } else if available!("avx2") && hi.len() >= 16 {
-            join256(hi, lo, dst)
+            join256::<BF16>(hi, lo, dst)
         } else {
-            join128(hi, lo, dst)
+            join128::<BF16>(hi, lo, dst)
         }
     }
 }
 
 #[target_feature(enable = "avx512f,avx512bw")]
-unsafe fn split512(src: &[u8], hi: &mut [u8], lo: &mut [u8]) -> usize {
+unsafe fn split512<const BF16: bool>(src: &[u8], hi: &mut [u8], lo: &mut [u8]) -> usize {
     let n = hi.len() / 32 * 32;
     for i in (0..n).step_by(32) {
         // SAFETY: AVX-512BW checked above. Each 64-byte unaligned input maps
         // to two disjoint 32-byte planes within the asserted lengths.
         unsafe {
             let v = _mm512_loadu_si512(src.as_ptr().add(2 * i).cast());
-            _mm256_storeu_si256(lo.as_mut_ptr().add(i).cast(), _mm512_cvtepi16_epi8(v));
-            _mm256_storeu_si256(
-                hi.as_mut_ptr().add(i).cast(),
-                _mm512_cvtepi16_epi8(_mm512_srli_epi16::<8>(v)),
-            );
+            let (l, h) = if BF16 {
+                (
+                    _mm512_or_si512(
+                        _mm512_and_si512(v, _mm512_set1_epi16(127)),
+                        _mm512_and_si512(_mm512_srli_epi16::<8>(v), _mm512_set1_epi16(128)),
+                    ),
+                    _mm512_srli_epi16::<7>(v),
+                )
+            } else {
+                (v, _mm512_srli_epi16::<8>(v))
+            };
+            _mm256_storeu_si256(lo.as_mut_ptr().add(i).cast(), _mm512_cvtepi16_epi8(l));
+            _mm256_storeu_si256(hi.as_mut_ptr().add(i).cast(), _mm512_cvtepi16_epi8(h));
         }
     }
     n
 }
 
 #[target_feature(enable = "avx512f,avx512bw")]
-unsafe fn join512(hi: &[u8], lo: &[u8], dst: &mut [u8]) -> usize {
+unsafe fn join512<const BF16: bool>(hi: &[u8], lo: &[u8], dst: &mut [u8]) -> usize {
     let n = hi.len() / 32 * 32;
     for i in (0..n).step_by(32) {
         // SAFETY: AVX-512BW checked, full 32-byte inputs and exclusive
@@ -55,17 +63,25 @@ unsafe fn join512(hi: &[u8], lo: &[u8], dst: &mut [u8]) -> usize {
         unsafe {
             let l = _mm512_cvtepu8_epi16(_mm256_loadu_si256(lo.as_ptr().add(i).cast()));
             let h = _mm512_cvtepu8_epi16(_mm256_loadu_si256(hi.as_ptr().add(i).cast()));
-            _mm512_storeu_si512(
-                dst.as_mut_ptr().add(2 * i).cast(),
-                _mm512_or_si512(l, _mm512_slli_epi16::<8>(h)),
-            );
+            let word = if BF16 {
+                _mm512_or_si512(
+                    _mm512_slli_epi16::<7>(h),
+                    _mm512_or_si512(
+                        _mm512_and_si512(l, _mm512_set1_epi16(127)),
+                        _mm512_slli_epi16::<8>(_mm512_and_si512(l, _mm512_set1_epi16(128))),
+                    ),
+                )
+            } else {
+                _mm512_or_si512(l, _mm512_slli_epi16::<8>(h))
+            };
+            _mm512_storeu_si512(dst.as_mut_ptr().add(2 * i).cast(), word);
         }
     }
     n
 }
 
 #[target_feature(enable = "avx2")]
-unsafe fn split256(src: &[u8], hi: &mut [u8], lo: &mut [u8]) -> usize {
+unsafe fn split256<const BF16: bool>(src: &[u8], hi: &mut [u8], lo: &mut [u8]) -> usize {
     let n = hi.len() / 16 * 16;
     let mask = _mm256_broadcastsi128_si256(_mm_setr_epi8(
         0, 2, 4, 6, 8, 10, 12, 14, 1, 3, 5, 7, 9, 11, 13, 15,
@@ -76,18 +92,17 @@ unsafe fn split256(src: &[u8], hi: &mut [u8], lo: &mut [u8]) -> usize {
         unsafe {
             let v = _mm256_loadu_si256(src.as_ptr().add(2 * i).cast());
             let p = _mm256_permute4x64_epi64::<0xd8>(_mm256_shuffle_epi8(v, mask));
-            _mm_storeu_si128(lo.as_mut_ptr().add(i).cast(), _mm256_castsi256_si128(p));
-            _mm_storeu_si128(
-                hi.as_mut_ptr().add(i).cast(),
-                _mm256_extracti128_si256::<1>(p),
-            );
+            let (l, h) =
+                split_bytes::<BF16>(_mm256_castsi256_si128(p), _mm256_extracti128_si256::<1>(p));
+            _mm_storeu_si128(lo.as_mut_ptr().add(i).cast(), l);
+            _mm_storeu_si128(hi.as_mut_ptr().add(i).cast(), h);
         }
     }
     n
 }
 
 #[target_feature(enable = "avx2")]
-unsafe fn join256(hi: &[u8], lo: &[u8], dst: &mut [u8]) -> usize {
+unsafe fn join256<const BF16: bool>(hi: &[u8], lo: &[u8], dst: &mut [u8]) -> usize {
     let n = hi.len() / 16 * 16;
     for i in (0..n).step_by(16) {
         // SAFETY: AVX2 checked, unaligned 16-byte inputs and exclusive
@@ -95,17 +110,40 @@ unsafe fn join256(hi: &[u8], lo: &[u8], dst: &mut [u8]) -> usize {
         unsafe {
             let l = _mm256_cvtepu8_epi16(_mm_loadu_si128(lo.as_ptr().add(i).cast()));
             let h = _mm256_cvtepu8_epi16(_mm_loadu_si128(hi.as_ptr().add(i).cast()));
-            _mm256_storeu_si256(
-                dst.as_mut_ptr().add(2 * i).cast(),
-                _mm256_or_si256(l, _mm256_slli_epi16::<8>(h)),
-            );
+            let word = if BF16 {
+                _mm256_or_si256(
+                    _mm256_slli_epi16::<7>(h),
+                    _mm256_or_si256(
+                        _mm256_and_si256(l, _mm256_set1_epi16(127)),
+                        _mm256_slli_epi16::<8>(_mm256_and_si256(l, _mm256_set1_epi16(128))),
+                    ),
+                )
+            } else {
+                _mm256_or_si256(l, _mm256_slli_epi16::<8>(h))
+            };
+            _mm256_storeu_si256(dst.as_mut_ptr().add(2 * i).cast(), word);
         }
     }
     n
 }
 
 #[target_feature(enable = "sse2")]
-unsafe fn split128(src: &[u8], hi: &mut [u8], lo: &mut [u8]) -> usize {
+fn split_bytes<const BF16: bool>(l: __m128i, h: __m128i) -> (__m128i, __m128i) {
+    if !BF16 {
+        return (l, h);
+    }
+    let sign = _mm_set1_epi8(-128);
+    (
+        _mm_or_si128(_mm_and_si128(h, sign), _mm_andnot_si128(sign, l)),
+        _mm_or_si128(
+            _mm_add_epi8(h, h),
+            _mm_and_si128(_mm_srli_epi16::<7>(l), _mm_set1_epi8(1)),
+        ),
+    )
+}
+
+#[target_feature(enable = "sse2")]
+unsafe fn split128<const BF16: bool>(src: &[u8], hi: &mut [u8], lo: &mut [u8]) -> usize {
     let n = hi.len() / 16 * 16;
     let mask = _mm_set1_epi16(255);
     for i in (0..n).step_by(16) {
@@ -115,21 +153,19 @@ unsafe fn split128(src: &[u8], hi: &mut [u8], lo: &mut [u8]) -> usize {
             let p = src.as_ptr().add(2 * i);
             let a = _mm_loadu_si128(p.cast());
             let b = _mm_loadu_si128(p.add(16).cast());
-            _mm_storeu_si128(
-                lo.as_mut_ptr().add(i).cast(),
+            let (l, h) = split_bytes::<BF16>(
                 _mm_packus_epi16(_mm_and_si128(a, mask), _mm_and_si128(b, mask)),
-            );
-            _mm_storeu_si128(
-                hi.as_mut_ptr().add(i).cast(),
                 _mm_packus_epi16(_mm_srli_epi16::<8>(a), _mm_srli_epi16::<8>(b)),
             );
+            _mm_storeu_si128(lo.as_mut_ptr().add(i).cast(), l);
+            _mm_storeu_si128(hi.as_mut_ptr().add(i).cast(), h);
         }
     }
     n
 }
 
 #[target_feature(enable = "sse2")]
-unsafe fn join128(hi: &[u8], lo: &[u8], dst: &mut [u8]) -> usize {
+unsafe fn join128<const BF16: bool>(hi: &[u8], lo: &[u8], dst: &mut [u8]) -> usize {
     let n = hi.len() / 16 * 16;
     for i in (0..n).step_by(16) {
         // SAFETY: SSE2 by cfg, unaligned full 16-byte inputs, 32 bytes of
@@ -137,6 +173,21 @@ unsafe fn join128(hi: &[u8], lo: &[u8], dst: &mut [u8]) -> usize {
         unsafe {
             let l = _mm_loadu_si128(lo.as_ptr().add(i).cast());
             let h = _mm_loadu_si128(hi.as_ptr().add(i).cast());
+            let (l, h) = if BF16 {
+                let sign = _mm_set1_epi8(-128);
+                (
+                    _mm_or_si128(
+                        _mm_andnot_si128(sign, l),
+                        _mm_and_si128(sign, _mm_slli_epi16::<7>(h)),
+                    ),
+                    _mm_or_si128(
+                        _mm_and_si128(sign, l),
+                        _mm_andnot_si128(sign, _mm_srli_epi16::<1>(h)),
+                    ),
+                )
+            } else {
+                (l, h)
+            };
             let p = dst.as_mut_ptr().add(2 * i);
             _mm_storeu_si128(p.cast(), _mm_unpacklo_epi8(l, h));
             _mm_storeu_si128(p.add(16).cast(), _mm_unpackhi_epi8(l, h));
@@ -312,13 +363,87 @@ unsafe fn reduce256(bins: &[[u32; 256]; 4], counts: &mut [u64; 256]) {
 // Compute x^(8*n-32) modulo the normal Castagnoli polynomial. CRC32Q on
 // the reversed product supplies the remaining factor x^32 and reduction.
 const fn shift_factor(n: usize) -> u32 {
+    power(n * 8 - 32)
+}
+
+const fn power(bits: usize) -> u32 {
     let mut x = 1u32;
-    let mut i = 32;
-    while i < n * 8 {
+    let mut i = 0;
+    while i < bits {
         x = (x << 1) ^ if x >> 31 != 0 { 0x1edc6f41 } else { 0 };
         i += 1;
     }
     x
+}
+
+// A reflected 64x64 carryless product reversed over 128 bits has one
+// extra factor of x. The low input word precedes the high one by 64 bits.
+const fn fold_keys(bytes: usize) -> [i64; 2] {
+    [
+        (power(bytes * 8 + 63) as u64).reverse_bits() as i64,
+        (power(bytes * 8 - 1) as u64).reverse_bits() as i64,
+    ]
+}
+
+#[target_feature(enable = "avx512f,vpclmulqdq,pclmulqdq,sse4.2")]
+unsafe fn wide_crc(seed: u32, data: &[[u8; 256]]) -> u32 {
+    macro_rules! fold {
+        ($x:expr,$y:expr,$bytes:literal) => {{
+            const KEYS: [i64; 2] = fold_keys($bytes);
+            let k = _mm512_set_epi64(
+                KEYS[1], KEYS[0], KEYS[1], KEYS[0], KEYS[1], KEYS[0], KEYS[1], KEYS[0],
+            );
+            _mm512_ternarylogic_epi64::<0x96>(
+                _mm512_clmulepi64_epi128::<0>($x, k),
+                _mm512_clmulepi64_epi128::<0x11>($x, k),
+                $y,
+            )
+        }};
+    }
+    let (first, rest) = data.split_first().unwrap();
+    let load = |block: &[u8; 256]| -> [__m512i; 4] {
+        core::array::from_fn(|i| {
+            // SAFETY: four unaligned 64-byte reads cover exactly one block.
+            unsafe { _mm512_loadu_si512(block.as_ptr().add(i * 64).cast()) }
+        })
+    };
+    let mut v = load(first);
+    v[0] = _mm512_xor_si512(v[0], _mm512_zextsi128_si512(_mm_cvtsi32_si128(seed as i32)));
+    for block in rest {
+        let next = load(block);
+        for i in 0..4 {
+            v[i] = fold!(v[i], next[i], 256);
+        }
+    }
+    let a = fold!(v[0], v[2], 128);
+    let b = fold!(v[1], v[3], 128);
+    let words = fold!(a, b, 64);
+    macro_rules! merge {
+        ($x:expr,$y:expr,$bytes:literal) => {{
+            const KEYS: [i64; 2] = fold_keys($bytes);
+            let k = _mm_set_epi64x(KEYS[1], KEYS[0]);
+            _mm_xor_si128(
+                $y,
+                _mm_xor_si128(
+                    _mm_clmulepi64_si128::<0>($x, k),
+                    _mm_clmulepi64_si128::<0x11>($x, k),
+                ),
+            )
+        }};
+    }
+    let lo = merge!(
+        _mm512_castsi512_si128(words),
+        _mm512_extracti32x4_epi32::<2>(words),
+        32
+    );
+    let hi = merge!(
+        _mm512_extracti32x4_epi32::<1>(words),
+        _mm512_extracti32x4_epi32::<3>(words),
+        32
+    );
+    let last = merge!(lo, hi, 16);
+    let crc = _mm_crc32_u64(0, _mm_cvtsi128_si64(last) as u64);
+    _mm_crc32_u64(crc, _mm_cvtsi128_si64(_mm_srli_si128::<8>(last)) as u64) as u32
 }
 
 #[target_feature(enable = "sse4.2,pclmulqdq")]
@@ -348,7 +473,16 @@ unsafe fn parallel_crc(mut a: u32, data: &[u8]) -> u32 {
 #[target_feature(enable = "sse4.2")]
 pub(super) unsafe fn crc(crc: u32, mut data: &[u8]) -> u32 {
     let mut v = !crc;
-    if data.len() >= 768 && available!("pclmulqdq") {
+    if data.len() >= 1024
+        && available!("avx512f")
+        && available!("vpclmulqdq")
+        && available!("pclmulqdq")
+    {
+        let (blocks, tail) = data.as_chunks::<256>();
+        // SAFETY: all four ISAs checked, at least four whole blocks.
+        v = unsafe { wide_crc(v, blocks) };
+        data = tail;
+    } else if data.len() >= 768 && available!("pclmulqdq") {
         // SAFETY: caller detected SSE4.2 and we checked PCLMULQDQ. Only
         // complete chunks of the shared input are read via safe byte slices.
         v = unsafe { parallel_crc(v, data) };
@@ -458,7 +592,7 @@ pub(super) unsafe fn join_fp8(exp: &[u8], sm: &[u8], dst: &mut [u8]) -> usize {
 }
 
 #[target_feature(enable = "avx512f,avx512bw")]
-pub(super) unsafe fn unpack_mx(book: &[u16; 256], indices: &[u8], dst: &mut [u8]) {
+pub(super) unsafe fn unpack_mx(book: &[u8; 512], indices: &[u8], dst: &mut [u8]) {
     const INVERSE: [u16; 32] = {
         let mut perm = [0; 32];
         let mut i = 0;
@@ -472,9 +606,36 @@ pub(super) unsafe fn unpack_mx(book: &[u16; 256], indices: &[u8], dst: &mut [u8]
     // cover the fixed 256 words. Each row owns 64 output bytes and reads
     // 32 indices, the permutation is a separate fixed 32-word array.
     unsafe {
-        let chunks: [__m512i; 8] =
-            core::array::from_fn(|i| _mm512_loadu_si512(book.as_ptr().add(i * 32).cast()));
+        // A single pair of table registers suffices for small dictionaries.
+        // Check the indices themselves since unused entries are unconstrained.
         let order = _mm512_loadu_si512(INVERSE.as_ptr().cast());
+        let (blocks, tail) = indices.as_chunks::<64>();
+        let high = _mm512_set1_epi8(-64);
+        if tail.is_empty()
+            && blocks.iter().all(|block| {
+                let ids = _mm512_loadu_si512(block.as_ptr().cast());
+                _mm512_test_epi64_mask(ids, high) == 0
+            })
+        {
+            let a = _mm512_loadu_si512(book.as_ptr().cast());
+            let b = _mm512_loadu_si512(book.as_ptr().add(64).cast());
+            for (src, out) in indices
+                .as_chunks::<32>()
+                .0
+                .iter()
+                .zip(dst.as_chunks_mut::<64>().0)
+            {
+                let ids = _mm512_cvtepu8_epi16(_mm256_loadu_si256(src.as_ptr().cast()));
+                let words = _mm512_permutex2var_epi16(a, ids, b);
+                _mm512_storeu_si512(
+                    out.as_mut_ptr().cast(),
+                    _mm512_permutexvar_epi16(order, words),
+                );
+            }
+            return;
+        }
+        let chunks: [__m512i; 8] =
+            core::array::from_fn(|i| _mm512_loadu_si512(book.as_ptr().add(i * 64).cast()));
         for (src, out) in indices
             .as_chunks::<32>()
             .0
@@ -578,4 +739,185 @@ pub(super) unsafe fn narrow_histogram(data: &[u8], counts: &mut [u64; 256]) -> u
         *count += n;
     }
     done
+}
+
+// E2M1 coordinates multiplied by two are integers in [-12, 12]. Pair
+// adjacent coordinates for VPMADDWD. Squared distances fit in 12 bits,
+// weighted scores in 24, so all arithmetic and tie comparisons are exact.
+#[target_feature(enable = "avx512f,avx512bw,avx512vl")]
+pub(super) unsafe fn seed_mx(
+    unique: &[u16],
+    counts: &[u16],
+    book: &mut [u16; 256],
+    labels: &mut [u8],
+    mut best: usize,
+    lut: &[f32; 16],
+) {
+    let len = unique.len().next_multiple_of(16);
+    let mut pairs = [alloc::vec![0i32;len], alloc::vec![0i32;len]];
+    let mut weights = alloc::vec![0i32;len];
+    let mut nearest = alloc::vec![i32::MAX;len];
+    let mut ids = alloc::vec![0u8;len];
+    let scaled = lut.map(|v| (v * 2.) as i16);
+    for (i, &word) in unique.iter().enumerate() {
+        weights[i] = counts[i].into();
+        for (j, plane) in pairs.iter_mut().enumerate() {
+            let b = usize::from((word >> (8 * j)) & 255);
+            plane[i] = i32::from(scaled[b & 15] as u16) | (i32::from(scaled[b >> 4]) << 16);
+        }
+    }
+    for (slot, word) in book.iter_mut().enumerate() {
+        *word = unique[best];
+        let centers = pairs.each_ref().map(|p| _mm512_set1_epi32(p[best]));
+        let mut max = _mm512_set1_epi32(-1);
+        let mut arg = _mm512_setzero_si512();
+        let mut index = _mm512_set_epi32(15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0);
+        for i in (0..len).step_by(16) {
+            // SAFETY: all five arrays have len elements, a multiple of 16.
+            // Each unaligned access covers exactly 16 elements.
+            unsafe {
+                let mut d = _mm512_setzero_si512();
+                for j in 0..2 {
+                    let p = _mm512_loadu_si512(pairs[j].as_ptr().add(i).cast());
+                    let x = _mm512_sub_epi16(p, centers[j]);
+                    d = _mm512_add_epi32(d, _mm512_madd_epi16(x, x));
+                }
+                let ptr = nearest.as_mut_ptr().add(i).cast();
+                let old = _mm512_loadu_si512(ptr);
+                let update = _mm512_cmplt_epi32_mask(d, old);
+                _mm_mask_storeu_epi8(
+                    ids.as_mut_ptr().add(i).cast(),
+                    update,
+                    _mm_set1_epi8(slot as i8),
+                );
+                let next = _mm512_min_epi32(old, d);
+                _mm512_storeu_si512(ptr, next);
+                let score =
+                    _mm512_mullo_epi32(next, _mm512_loadu_si512(weights.as_ptr().add(i).cast()));
+                arg = _mm512_mask_mov_epi32(arg, _mm512_cmpgt_epi32_mask(score, max), index);
+                max = _mm512_max_epi32(max, score);
+                index = _mm512_add_epi32(index, _mm512_set1_epi32(16));
+            }
+        }
+        // Zero-weight padding cannot win against the first real entry.
+        let ties = _mm512_cmpeq_epi32_mask(max, _mm512_set1_epi32(_mm512_reduce_max_epi32(max)));
+        best = _mm512_mask_reduce_min_epi32(ties, arg) as usize;
+    }
+    labels.copy_from_slice(&ids[..unique.len()]);
+}
+
+// Seven stages on eight registers. Within a vector the high member of
+// each pair receives partner - self. Preserve the scalar operand order.
+#[target_feature(enable = "avx512f")]
+pub(super) unsafe fn fwht128(buf: &mut [f32]) {
+    for block in buf.as_chunks_mut::<128>().0 {
+        let mut v: [__m512; 8] = core::array::from_fn(|i| {
+            // SAFETY: i < 8, each load covers 16 of the 128 floats.
+            let mut x = unsafe { _mm512_loadu_ps(block.as_ptr().add(i * 16)) };
+            macro_rules! stage {
+                ($other:expr,$mask:expr) => {{
+                    let y = $other;
+                    x = _mm512_mask_sub_ps(_mm512_add_ps(x, y), $mask, y, x);
+                }};
+            }
+            stage!(_mm512_permute_ps::<0xb1>(x), 0xaaaa);
+            stage!(_mm512_permute_ps::<0x4e>(x), 0xcccc);
+            stage!(_mm512_shuffle_f32x4::<0xb1>(x, x), 0xf0f0);
+            stage!(_mm512_shuffle_f32x4::<0x4e>(x, x), 0xff00);
+            x
+        });
+        macro_rules! combine {
+            ($n:literal) => {
+                for pair in v.as_chunks_mut::<$n>().0 {
+                    for i in 0..$n / 2 {
+                        let (x, y) = (pair[i], pair[i + $n / 2]);
+                        pair[i] = _mm512_add_ps(x, y);
+                        pair[i + $n / 2] = _mm512_sub_ps(x, y);
+                    }
+                }
+            };
+        }
+        combine!(2);
+        combine!(4);
+        combine!(8);
+        for (dst, x) in block.as_chunks_mut::<16>().0.iter_mut().zip(v) {
+            // SAFETY: dst covers the full unaligned store.
+            unsafe { _mm512_storeu_ps(dst.as_mut_ptr(), x) };
+        }
+    }
+}
+
+// For interleaved words whose high byte has a narrow magnitude and a
+// separate sign, count 64 high bytes in parallel. The low bytes retain
+// their full range. Stop before the first block that violates the mask.
+#[target_feature(enable = "avx512f,avx512bw,popcnt")]
+pub(super) unsafe fn interleaved_histogram(data: &[u8], counts: &mut [u64; 256]) -> usize {
+    let base = data[1] & 0x7c;
+    let codes: [u8; 8] = core::array::from_fn(|i| base | (i as u8 & 3) | ((i as u8 & 4) << 5));
+    let mut totals = [0u64; 8];
+    let mut bins = [[0u32; 256]; 4];
+    let mut done = 0;
+    for block in data.as_chunks::<128>().0 {
+        // SAFETY: the two unaligned vectors exhaust one complete block.
+        let high = unsafe {
+            let a = _mm512_loadu_si512(block.as_ptr().cast());
+            let b = _mm512_loadu_si512(block.as_ptr().add(64).cast());
+            _mm512_packus_epi16(_mm512_srli_epi16::<8>(a), _mm512_srli_epi16::<8>(b))
+        };
+        if _mm512_cmpeq_epi8_mask(
+            _mm512_and_si512(high, _mm512_set1_epi8(0x7c)),
+            _mm512_set1_epi8(base as i8),
+        ) != u64::MAX
+        {
+            break;
+        }
+        for (total, code) in totals.iter_mut().zip(codes) {
+            *total +=
+                u64::from(_mm512_cmpeq_epi8_mask(high, _mm512_set1_epi8(code as i8)).count_ones());
+        }
+        for b in block.as_chunks::<8>().0 {
+            bins[0][b[0] as usize] += 1;
+            bins[1][b[2] as usize] += 1;
+            bins[2][b[4] as usize] += 1;
+            bins[3][b[6] as usize] += 1;
+        }
+        done += 128;
+    }
+    if done != 0 {
+        for (code, total) in codes.into_iter().zip(totals) {
+            counts[code as usize] += total;
+        }
+        // SAFETY: AVX-512F enabled here. The fixed arrays cover all bins.
+        unsafe { reduce512(&bins, counts) };
+    }
+    done
+}
+
+#[target_feature(enable = "avx512f,avx512bw")]
+pub(super) unsafe fn quantize_four(src: &[f32], lut: &[f32; 16], dst: &mut [u8]) -> usize {
+    // SAFETY: the lookup table holds exactly one unaligned vector.
+    let centers = unsafe { _mm512_loadu_ps(lut.as_ptr()) };
+    for (group, out) in src
+        .as_chunks::<16>()
+        .0
+        .iter()
+        .zip(dst.as_chunks_mut::<8>().0)
+    {
+        // SAFETY: group has 16 elements, no alignment needed.
+        let z = unsafe { _mm512_loadu_ps(group.as_ptr()) };
+        let mut lo = _mm512_setzero_si512();
+        for step in [8, 4, 2, 1] {
+            let mid = _mm512_add_epi32(lo, _mm512_set1_epi32(step));
+            let left = _mm512_sub_epi32(mid, _mm512_set1_epi32(1));
+            let a = _mm512_sub_ps(z, _mm512_permutexvar_ps(left, centers));
+            let b = _mm512_sub_ps(z, _mm512_permutexvar_ps(mid, centers));
+            let closer = _mm512_cmplt_ps_mask(_mm512_mul_ps(b, b), _mm512_mul_ps(a, a));
+            lo = _mm512_mask_mov_epi32(lo, closer, mid);
+        }
+        let bytes = _mm512_cvtepi32_epi8(lo);
+        let packed = _mm_or_si128(bytes, _mm_srli_epi16::<4>(bytes));
+        let words = _mm_and_si128(packed, _mm_set1_epi16(255));
+        *out = _mm_cvtsi128_si64(_mm_packus_epi16(words, words)).to_le_bytes();
+    }
+    src.len() / 16 * 16
 }

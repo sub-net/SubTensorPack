@@ -392,7 +392,7 @@ fn encode_lossless_tiled(
         let mut sm = [0; 4096];
         for chunk in raw.chunks(8192) {
             let n = chunk.len() / 2;
-            crate::plane::split_bf16(chunk, &mut exp[..n], &mut sm[..n]);
+            simd::split_bf16(chunk, &mut exp[..n], &mut sm[..n]);
             simd::histogram_u8(&exp[..n], &mut counts[0]);
             simd::histogram_u8(&sm[..n], &mut counts[1]);
         }

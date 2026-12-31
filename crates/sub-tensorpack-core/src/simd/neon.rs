@@ -1,43 +1,57 @@
 use core::arch::aarch64::*;
 
-pub(super) fn split(src: &[u8], hi: &mut [u8], lo: &mut [u8]) -> usize {
+pub(super) fn split<const BF16: bool>(src: &[u8], hi: &mut [u8], lo: &mut [u8]) -> usize {
     let n = hi.len() / 16 * 16;
     for i in (0..n).step_by(16) {
         // SAFETY: NEON by cfg, unaligned 32-byte reads and two disjoint
         // 16-byte writes are in bounds by the parent's slice checks.
         unsafe {
             let pair = vld2q_u8(src.as_ptr().add(i * 2));
-            vst1q_u8(lo.as_mut_ptr().add(i), pair.0);
-            vst1q_u8(hi.as_mut_ptr().add(i), pair.1);
+            let (l, h) = if BF16 {
+                (
+                    vbslq_u8(vdupq_n_u8(128), pair.1, pair.0),
+                    vsliq_n_u8::<1>(vshrq_n_u8::<7>(pair.0), pair.1),
+                )
+            } else {
+                (pair.0, pair.1)
+            };
+            vst1q_u8(lo.as_mut_ptr().add(i), l);
+            vst1q_u8(hi.as_mut_ptr().add(i), h);
         }
     }
     n
 }
 
-pub(super) fn join(hi: &[u8], lo: &[u8], dst: &mut [u8]) -> usize {
+pub(super) fn join<const BF16: bool>(hi: &[u8], lo: &[u8], dst: &mut [u8]) -> usize {
     let n = hi.len() / 16 * 16;
     for i in (0..n).step_by(16) {
         // SAFETY: NEON by cfg, full unaligned 16-byte inputs and 32-byte
         // exclusive output per group by the caller's length checks.
         unsafe {
             let pair = uint8x16x2_t(vld1q_u8(lo.as_ptr().add(i)), vld1q_u8(hi.as_ptr().add(i)));
+            let pair = if BF16 {
+                uint8x16x2_t(
+                    vsliq_n_u8::<7>(pair.0, pair.1),
+                    vsriq_n_u8::<1>(pair.0, pair.1),
+                )
+            } else {
+                pair
+            };
             vst2q_u8(dst.as_mut_ptr().add(i * 2), pair);
         }
     }
     n
 }
 
-#[cfg(target_feature = "crc")]
-pub(super) fn crc(crc: u32, data: &[u8]) -> u32 {
+#[target_feature(enable = "crc")]
+pub(super) unsafe fn crc(crc: u32, data: &[u8]) -> u32 {
     let mut v = !crc;
     let (chunks, tail) = data.as_chunks::<8>();
     for b in chunks {
-        // SAFETY: crc is a module-level function cfg prerequisite. Register operands only.
-        v = unsafe { __crc32cd(v, u64::from_le_bytes(*b)) };
+        v = __crc32cd(v, u64::from_le_bytes(*b));
     }
     for &b in tail {
-        // SAFETY: crc is a module-level function cfg prerequisite. Register operands only.
-        v = unsafe { __crc32cb(v, b) };
+        v = __crc32cb(v, b);
     }
     !v
 }

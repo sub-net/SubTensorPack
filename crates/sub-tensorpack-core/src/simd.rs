@@ -24,13 +24,13 @@ mod x86;
 
 // Backends consume whole vectors and leave the tail to the same scalar code.
 macro_rules! backend {
-    ($name:ident($($arg:expr),*)) => {{
+    ($name:ident $(::<$bf:literal>)? ($($arg:expr),*)) => {{
         #[cfg(all(feature="simd",target_arch="x86_64",target_feature="sse2"))]
-        {x86::$name($($arg),*)}
+        {x86::$name $(::<$bf>)? ($($arg),*)}
         #[cfg(all(feature="simd",target_arch="aarch64",target_feature="neon"))]
-        {neon::$name($($arg),*)}
+        {neon::$name $(::<$bf>)? ($($arg),*)}
         #[cfg(all(feature="simd",target_arch="wasm32",target_feature="simd128"))]
-        {wasm::$name($($arg),*)}
+        {wasm::$name $(::<$bf>)? ($($arg),*)}
         #[cfg(not(all(feature="simd",any(
             all(target_arch="x86_64",target_feature="sse2"),
             all(target_arch="aarch64",target_feature="neon"),
@@ -57,7 +57,11 @@ pub fn histogram_u8(data: &[u8], counts: &mut [u64; 256]) {
     {
         // SAFETY: features checked, input contains at least 256 bytes.
         // Shared input and exclusive counts do not overlap.
-        let n = unsafe { x86::narrow_histogram(data, counts) };
+        let mut n = unsafe { x86::narrow_histogram(data, counts) };
+        if n == 0 && data.len() >= 1024 {
+            // SAFETY: same ISA checks, bounded batch for u32 counters.
+            n = unsafe { x86::interleaved_histogram(&data[..data.len().min(1 << 28)], counts) };
+        }
         &data[n..]
     } else {
         data
@@ -88,7 +92,7 @@ pub fn histogram_u8(data: &[u8], counts: &mut [u64; 256]) {
 pub fn split_u16_bytes(src: &[u8], hi: &mut [u8], lo: &mut [u8]) {
     assert_eq!(hi.len(), lo.len());
     assert_eq!(src.len(), hi.len() * 2);
-    let i = backend!(split(src, hi, lo));
+    let i = backend!(split::<false>(src, hi, lo));
     split_u16_bytes_scalar(&src[2 * i..], &mut hi[i..], &mut lo[i..]);
 }
 
@@ -102,10 +106,35 @@ pub fn split_u16_bytes_scalar(src: &[u8], hi: &mut [u8], lo: &mut [u8]) {
 pub fn join_u16_bytes(hi: &[u8], lo: &[u8], dst: &mut [u8]) {
     assert_eq!(hi.len(), lo.len());
     assert_eq!(dst.len(), hi.len() * 2);
-    let start = backend!(join(hi, lo, dst));
+    let start = backend!(join::<false>(hi, lo, dst));
     for i in start..hi.len() {
         dst[i * 2] = lo[i];
         dst[i * 2 + 1] = hi[i];
+    }
+}
+
+pub(crate) fn split_bf16(src: &[u8], exp: &mut [u8], sm: &mut [u8]) {
+    assert_eq!(exp.len(), sm.len());
+    assert_eq!(src.len(), 2 * exp.len());
+    let start = backend!(split::<true>(src, exp, sm));
+    for (i, &[lo, hi]) in src.as_chunks::<2>().0.iter().enumerate().skip(start) {
+        exp[i] = (hi << 1) | (lo >> 7);
+        sm[i] = (hi & 128) | (lo & 127);
+    }
+}
+
+pub(crate) fn join_bf16(exp: &[u8], sm: &[u8], dst: &mut [u8]) {
+    assert_eq!(exp.len(), sm.len());
+    assert_eq!(dst.len(), 2 * exp.len());
+    let start = backend!(join::<true>(exp, sm, dst));
+    for (i, pair) in dst
+        .as_chunks_mut::<2>()
+        .0
+        .iter_mut()
+        .enumerate()
+        .skip(start)
+    {
+        *pair = [(exp[i] << 7) | (sm[i] & 127), (sm[i] & 128) | (exp[i] >> 1)];
     }
 }
 
@@ -141,21 +170,17 @@ pub(crate) fn crc(crc: u32, data: &[u8]) -> u32 {
         // SAFETY: SSE4.2 detected, kernel uses only bounded, unaligned reads.
         return unsafe { x86::crc(crc, data) };
     }
-    #[cfg(all(
-        feature = "simd",
-        target_arch = "aarch64",
-        target_feature = "neon",
-        target_feature = "crc"
-    ))]
+    #[cfg(all(feature = "simd", target_arch = "aarch64", target_feature = "neon"))]
     {
-        return neon::crc(crc, data);
+        #[cfg(feature = "std")]
+        let crc_supported = std::arch::is_aarch64_feature_detected!("crc");
+        #[cfg(not(feature = "std"))]
+        let crc_supported = cfg!(target_feature = "crc");
+        if crc_supported {
+            // SAFETY: CRC instructions enabled, input read via safe slices.
+            return unsafe { neon::crc(crc, data) };
+        }
     }
-    #[cfg(not(all(
-        feature = "simd",
-        target_arch = "aarch64",
-        target_feature = "neon",
-        target_feature = "crc"
-    )))]
     crate::crc32c::crc32c_update_scalar(crc, data)
 }
 
@@ -208,7 +233,7 @@ pub(crate) fn join_fp8(exp: &[u8], sm: &[u8], dst: &mut [u8]) -> usize {
     0
 }
 
-pub(crate) fn unpack_mx(book: &[u16; 256], indices: &[u8], dst: &mut [u8]) -> bool {
+pub(crate) fn unpack_mx(book: &[u8; 512], indices: &[u8], dst: &mut [u8]) -> bool {
     assert_eq!(dst.len(), indices.len() * 2);
     assert!(indices.len().is_multiple_of(32));
     #[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
@@ -243,5 +268,48 @@ pub(crate) fn join_fp32(exp: &[u8], sm: &[u8], dst: &mut [u8]) -> usize {
         // accesses to the two inputs and exclusive destination.
         return unsafe { x86::join_fp32(exp, sm, dst) };
     }
+    0
+}
+
+pub(crate) fn seed_mx(
+    unique: &[u16],
+    counts: &[u16],
+    book: &mut [u16; 256],
+    labels: &mut [u8],
+    best: usize,
+    lut: &[f32; 16],
+) -> bool {
+    assert_eq!(unique.len(), counts.len());
+    assert_eq!(unique.len(), labels.len());
+    assert!(best < unique.len() && unique.len() <= 4096);
+    #[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
+    if available!("avx512f") && available!("avx512bw") && available!("avx512vl") {
+        // SAFETY: ISA checked. The kernel pads each input to whole vectors.
+        unsafe { x86::seed_mx(unique, counts, book, labels, best, lut) };
+        return true;
+    }
+    let _ = (book, lut);
+    false
+}
+
+pub(crate) fn fwht_prefix(buf: &mut [f32]) -> usize {
+    assert!(buf.len().is_power_of_two());
+    #[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
+    if buf.len() >= 128 && available!("avx512f") {
+        // SAFETY: ISA checked and each chunk contains eight disjoint vectors.
+        unsafe { x86::fwht128(buf) };
+        return 128;
+    }
+    1
+}
+
+pub(crate) fn quantize_four(src: &[f32], lut: &[f32; 16], dst: &mut [u8]) -> usize {
+    assert_eq!(src.len(), dst.len() * 2);
+    #[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
+    if src.len() >= 16 && available!("avx512f") && available!("avx512bw") {
+        // SAFETY: checked ISA and two coordinates per output byte.
+        return unsafe { x86::quantize_four(src, lut, dst) };
+    }
+    let _ = lut;
     0
 }

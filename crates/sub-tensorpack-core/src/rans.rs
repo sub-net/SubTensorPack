@@ -37,6 +37,7 @@ pub struct RansTable {
     /// Slot-to-symbol lookup table for `O(1)` decoding.
     slots: alloc::boxed::Box<[u32; 4096]>,
     reciprocals: [u64; 256],
+    single_byte: bool,
 }
 
 impl RansTable {
@@ -136,7 +137,71 @@ impl RansTable {
             cum,
             slots,
             reciprocals,
+            single_byte: freqs.iter().all(|&f| f == 0 || f >= 16),
         })
+    }
+
+    #[inline(always)]
+    fn advance(&self, byte: u8, state: &mut u32, buf: &mut [u8], end: &mut usize) -> bool {
+        let sym = byte as usize;
+        let freq = u32::from(self.freqs[sym]);
+        let mut x = *state;
+        let limit = freq << 19;
+        let mut n = usize::from(x >= limit);
+        if self.single_byte {
+            buf[*end - 1] = x as u8;
+        } else {
+            buf[*end - 2..*end].copy_from_slice(&(x as u16).to_be_bytes());
+            n += usize::from((x >> 8) >= limit);
+        }
+        *end -= n;
+        x >>= n * 8;
+        // x < f * 2^19. Rounding the reciprocal up adds < 2^-12
+        // to x/f, less than the smallest nonzero gap 1/f. Product < 2^63.
+        let q = ((u64::from(x) * self.reciprocals[sym]) >> 43) as u32;
+        *state = x + q * (PROB_SCALE - freq) + u32::from(self.cum[sym]);
+        freq != 0
+    }
+
+    // Even the smallest next state (RANS_L >> 12) needs at most two
+    // bytes. For f >= 16 one suffices. Read ahead in all four independent
+    // lanes, then switch to checked refill when any lane runs short.
+    #[inline]
+    fn decode_groups<const N: usize>(
+        &self,
+        states: &mut [u32; 4],
+        lanes: &[&[u8]; 4],
+        cursors: &mut [usize; 4],
+        dst: &mut [u8],
+    ) -> usize {
+        let mut done = 0;
+        for group in dst.as_chunks_mut::<4>().0 {
+            if (0..4).any(|l| lanes[l].len() - cursors[l] < N) {
+                break;
+            }
+            for l in 0..4 {
+                let x = states[l];
+                let entry = self.slots[(x & 4095) as usize];
+                group[l] = entry as u8;
+                let next = ((entry >> 20) + 1) * (x >> 12) + ((entry >> 8) & 4095);
+                let pos = cursors[l];
+                let mut value = next;
+                if N == 2 && next < (RANS_L >> 8) {
+                    value = (next << 16)
+                        | u32::from(u16::from_be_bytes([lanes[l][pos], lanes[l][pos + 1]]));
+                    cursors[l] += 2;
+                } else {
+                    let byte = lanes[l][pos];
+                    if next < RANS_L {
+                        value = (next << 8) | u32::from(byte);
+                    }
+                    cursors[l] += usize::from(next < RANS_L);
+                }
+                states[l] = value;
+            }
+            done += 4;
+        }
+        done
     }
 
     /// Compute zero-order empirical Shannon entropy in bits per byte from `counts`.
@@ -195,7 +260,7 @@ pub(crate) fn encode_reusing(
     input: &[u8],
     table: &RansTable,
     out: &mut Vec<u8>,
-    lane_rev: &mut Lanes,
+    lanes: &mut Lanes,
 ) {
     if input.is_empty() {
         out.push(TILE_TAG_RAW);
@@ -209,36 +274,31 @@ pub(crate) fn encode_reusing(
     }
 
     let mut states = [RANS_L; RANS_LANES];
-    for lane in lane_rev.iter_mut() {
-        lane.clear();
+    // A state is below 2^31 and the smallest nonzero limit is 2^19.
+    // Speculatively store the low bytes, then advance only by the number
+    // emitted. Writing backwards leaves each lane in wire order.
+    let capacity = input.len().div_ceil(4) * 2;
+    for lane in lanes.iter_mut() {
+        lane.resize(capacity, 0);
     }
+    let mut pos = [capacity; 4];
     let mut valid_table = true;
-    // Each group advances four independent states. Lanes run backwards,
-    // but their relative order within a group does not affect the bitstream.
-    for group in input.chunks(4).rev() {
-        for (lane, &byte) in group.iter().enumerate() {
-            let sym = byte as usize;
-            let freq = u32::from(table.freqs[sym]);
-            if freq == 0 {
-                valid_table = false;
-                break;
-            }
-            let mut x = states[lane];
-            let limit = freq << 19;
-            while x >= limit {
-                lane_rev[lane].push(x as u8);
-                x >>= 8;
-            }
-            // x < f * 2^19. Rounding the reciprocal up adds < 2^-12
-            // to x/f, less than the smallest nonzero gap 1/f. Product < 2^63.
-            let q = ((u64::from(x) * table.reciprocals[sym]) >> 43) as u32;
-            states[lane] = x + q * (PROB_SCALE - freq) + u32::from(table.cum[sym]);
-        }
-        if !valid_table {
-            break;
+    let (groups, tail) = input.as_chunks::<4>();
+    for (lane, &byte) in tail.iter().enumerate() {
+        valid_table &= table.advance(byte, &mut states[lane], &mut lanes[lane], &mut pos[lane]);
+    }
+    for group in groups.iter().rev() {
+        for lane in 0..4 {
+            valid_table &= table.advance(
+                group[lane],
+                &mut states[lane],
+                &mut lanes[lane],
+                &mut pos[lane],
+            );
         }
     }
-    let rans_len = 1 + 16 + 16 + lane_rev.iter().map(|v| v.len()).sum::<usize>();
+    let lengths = pos.map(|p| capacity - p);
+    let rans_len = 33 + lengths.iter().sum::<usize>();
     let raw_len = 1 + input.len();
     if !valid_table || rans_len >= raw_len {
         out.push(TILE_TAG_RAW);
@@ -250,12 +310,11 @@ pub(crate) fn encode_reusing(
     for &st in &states {
         out.extend_from_slice(&st.to_le_bytes());
     }
-    for lv in lane_rev.iter() {
-        out.extend_from_slice(&(lv.len() as u32).to_le_bytes());
+    for len in lengths {
+        out.extend_from_slice(&(len as u32).to_le_bytes());
     }
-    for lv in lane_rev {
-        lv.reverse();
-        out.extend_from_slice(lv);
+    for (lv, start) in lanes.iter().zip(pos) {
+        out.extend_from_slice(&lv[start..]);
     }
 }
 
@@ -312,7 +371,18 @@ pub fn decode_block(src: &[u8], table: &RansTable, dst: &mut [u8]) -> Result<usi
                 pos = end;
             }
             let mut cursors = [0usize; RANS_LANES];
-            let done = simd::rans4(&mut states, &table.slots, &lane_slices, &mut cursors, dst)?;
+            let mut done = if table.single_byte {
+                table.decode_groups::<1>(&mut states, &lane_slices, &mut cursors, dst)
+            } else {
+                table.decode_groups::<2>(&mut states, &lane_slices, &mut cursors, dst)
+            };
+            done += simd::rans4(
+                &mut states,
+                &table.slots,
+                &lane_slices,
+                &mut cursors,
+                &mut dst[done..],
+            )?;
             for group in dst[done..].chunks_mut(4) {
                 for (lane, out) in group.iter_mut().enumerate() {
                     let x = states[lane];

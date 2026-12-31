@@ -1,5 +1,5 @@
 use core::arch::wasm32::*;
-pub(super) fn split(src: &[u8], hi: &mut [u8], lo: &mut [u8]) -> usize {
+pub(super) fn split<const BF16: bool>(src: &[u8], hi: &mut [u8], lo: &mut [u8]) -> usize {
     let n = hi.len() / 16 * 16;
     for i in (0..n).step_by(16) {
         // SAFETY: simd128 by cfg, two complete unaligned 16-byte input
@@ -8,19 +8,25 @@ pub(super) fn split(src: &[u8], hi: &mut [u8], lo: &mut [u8]) -> usize {
             let p = src.as_ptr().add(i * 2);
             let a = v128_load(p.cast());
             let b = v128_load(p.add(16).cast());
-            v128_store(
-                lo.as_mut_ptr().add(i).cast(),
-                i8x16_shuffle::<0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30>(a, b),
-            );
-            v128_store(
-                hi.as_mut_ptr().add(i).cast(),
-                i8x16_shuffle::<1, 3, 5, 7, 9, 11, 13, 15, 17, 19, 21, 23, 25, 27, 29, 31>(a, b),
-            );
+            let l =
+                i8x16_shuffle::<0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30>(a, b);
+            let h =
+                i8x16_shuffle::<1, 3, 5, 7, 9, 11, 13, 15, 17, 19, 21, 23, 25, 27, 29, 31>(a, b);
+            let (l, h) = if BF16 {
+                (
+                    v128_bitselect(h, l, u8x16_splat(128)),
+                    v128_or(u8x16_shl(h, 1), u8x16_shr(l, 7)),
+                )
+            } else {
+                (l, h)
+            };
+            v128_store(lo.as_mut_ptr().add(i).cast(), l);
+            v128_store(hi.as_mut_ptr().add(i).cast(), h);
         }
     }
     n
 }
-pub(super) fn join(hi: &[u8], lo: &[u8], dst: &mut [u8]) -> usize {
+pub(super) fn join<const BF16: bool>(hi: &[u8], lo: &[u8], dst: &mut [u8]) -> usize {
     let n = hi.len() / 16 * 16;
     for i in (0..n).step_by(16) {
         // SAFETY: simd128 by cfg, full 16-byte inputs and exclusive 32-byte
@@ -28,6 +34,14 @@ pub(super) fn join(hi: &[u8], lo: &[u8], dst: &mut [u8]) -> usize {
         unsafe {
             let a = v128_load(lo.as_ptr().add(i).cast());
             let b = v128_load(hi.as_ptr().add(i).cast());
+            let (a, b) = if BF16 {
+                (
+                    v128_or(v128_and(a, u8x16_splat(127)), u8x16_shl(b, 7)),
+                    v128_or(v128_and(a, u8x16_splat(128)), u8x16_shr(b, 1)),
+                )
+            } else {
+                (a, b)
+            };
             let p = dst.as_mut_ptr().add(i * 2);
             v128_store(
                 p.cast(),

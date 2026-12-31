@@ -53,13 +53,35 @@ pub fn fast_turboquant_encoded_len(dim: usize, bits: u8) -> Result<usize, Tensor
 pub fn fwht_inplace(buf: &mut [f32]) {
     let n = buf.len();
     assert!(n.is_power_of_two());
-    let mut h = 1;
+    // Fuse the small strides while each block is resident in registers.
+    // The remaining stages only have full, aligned-in-length butterflies.
+    let mut h = crate::simd::fwht_prefix(buf);
+    if h == 1 && n >= 16 {
+        for block in buf.as_chunks_mut::<16>().0 {
+            small_stage::<2>(block);
+            small_stage::<4>(block);
+            small_stage::<8>(block);
+            small_stage::<16>(block);
+        }
+        h = 16;
+    }
     while h < n {
         for pair in buf.chunks_exact_mut(2 * h) {
             let (a, b) = pair.split_at_mut(h);
             crate::simd::butterfly(a, b);
         }
         h *= 2;
+    }
+}
+
+#[inline(always)]
+fn small_stage<const N: usize>(block: &mut [f32; 16]) {
+    for pair in block.as_chunks_mut::<N>().0 {
+        for i in 0..N / 2 {
+            let (x, y) = (pair[i], pair[i + N / 2]);
+            pair[i] = x + y;
+            pair[i + N / 2] = x - y;
+        }
     }
 }
 
@@ -113,9 +135,19 @@ pub(crate) fn encode_with_work(
         *dst = if splitmix64(&mut rng) & 1 != 0 { -v } else { v };
     }
     fwht_inplace(work);
-    for (i, &val) in work.iter().enumerate() {
-        let q = quantize_scalar(val, bits);
-        pack_idx(idx_bytes, i, bits, q);
+    if bits == 4 && padded >= 2 {
+        let n = crate::simd::quantize_four(work, &LLOYD_4BIT, idx_bytes);
+        for (byte, &[x, y]) in idx_bytes[n / 2..]
+            .iter_mut()
+            .zip(work[n..].as_chunks::<2>().0)
+        {
+            *byte = quantize_four(x) | (quantize_four(y) << 4);
+        }
+    } else {
+        for (i, &val) in work.iter().enumerate() {
+            let q = quantize_scalar(val, bits);
+            pack_idx(idx_bytes, i, bits, q);
+        }
     }
     Ok(())
 }
@@ -153,9 +185,18 @@ pub(crate) fn decode_with_work(
     let padded = dim.next_power_of_two();
     let idx_bytes = &idx[4..need];
     work.resize(padded, 0.0);
-    for (i, slot) in work.iter_mut().enumerate() {
-        let q = unpack_idx(idx_bytes, i, bits);
-        *slot = dequantize_scalar(q, bits);
+    if bits == 4 && padded >= 2 {
+        for (pair, &byte) in work.as_chunks_mut::<2>().0.iter_mut().zip(idx_bytes) {
+            *pair = [
+                LLOYD_4BIT[usize::from(byte & 15)],
+                LLOYD_4BIT[usize::from(byte >> 4)],
+            ];
+        }
+    } else {
+        for (i, slot) in work.iter_mut().enumerate() {
+            let q = unpack_idx(idx_bytes, i, bits);
+            *slot = dequantize_scalar(q, bits);
+        }
     }
 
     // Inverse FWHT uses the identical addition/subtraction butterfly.
@@ -193,6 +234,20 @@ fn splitmix64(state: &mut u64) -> u64 {
     z ^ (z >> 31)
 }
 
+// The sorted centroids give a unimodal distance sequence. Compare the
+// original f32 squared distances at each split to retain exact tie behavior.
+#[inline]
+fn quantize_four(z: f32) -> u8 {
+    let mut lo = 0;
+    for step in [8, 4, 2, 1] {
+        let mid = lo + step;
+        let a = z - LLOYD_4BIT[mid - 1];
+        let b = z - LLOYD_4BIT[mid];
+        lo += usize::from(b * b < a * a) * step;
+    }
+    lo as u8
+}
+
 #[inline]
 fn quantize_scalar(z: f32, bits: u8) -> u8 {
     match bits {
@@ -214,18 +269,7 @@ fn quantize_scalar(z: f32, bits: u8) -> u8 {
                 3
             }
         }
-        4 => {
-            let mut best = 0u8;
-            let mut best_d = f32::MAX;
-            for (i, &c) in LLOYD_4BIT.iter().enumerate() {
-                let d = (z - c) * (z - c);
-                if d < best_d {
-                    best_d = d;
-                    best = i as u8;
-                }
-            }
-            best
-        }
+        4 => quantize_four(z),
         _ => 0,
     }
 }
@@ -257,5 +301,36 @@ fn unpack_idx(buf: &[u8], i: usize, bits: u8) -> u8 {
         2 => (buf[i >> 2] >> ((i & 3) * 2)) & 3,
         4 => (buf[i >> 1] >> ((i & 1) * 4)) & 15,
         _ => 0,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn four_bit_search_matches_exhaustive_at_rounding_boundaries() {
+        let mut input = [0.; 64];
+        for (pair, group) in LLOYD_4BIT.windows(2).zip(input.as_chunks_mut::<4>().0) {
+            let mid = (pair[0] + pair[1]) * 0.5;
+            group.copy_from_slice(&[mid.next_down(), mid, mid.next_up(), pair[0]]);
+        }
+        let mut packed = [0; 32];
+        let done = crate::simd::quantize_four(&input, &LLOYD_4BIT, &mut packed);
+        for (i, &z) in input.iter().enumerate() {
+            let mut best = 0;
+            let mut min = f32::MAX;
+            for (j, &center) in LLOYD_4BIT.iter().enumerate() {
+                let d = (z - center) * (z - center);
+                if d < min {
+                    min = d;
+                    best = j as u8;
+                }
+            }
+            assert_eq!(quantize_four(z), best);
+            if i < done {
+                assert_eq!(unpack_idx(&packed, i, 4), best);
+            }
+        }
     }
 }

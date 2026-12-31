@@ -40,7 +40,7 @@ pub fn split_planes(raw: &[u8], dtype: TensorDtype, has_aux_scales: bool) -> Vec
             let n = raw.len() / 2;
             let mut exp = vec![0; n];
             let mut sm = vec![0; n];
-            split_bf16(&raw[..2 * n], &mut exp, &mut sm);
+            crate::simd::split_bf16(&raw[..2 * n], &mut exp, &mut sm);
             vec![exp, sm]
         }
         TensorDtype::Fp16 => {
@@ -135,12 +135,7 @@ pub fn join_planes(
             if planes[0].len() != n || planes[1].len() != n {
                 return Err(TensorError::LengthMismatch);
             }
-            crate::simd::join_u16_bytes(planes[0], planes[1], dst);
-            for pair in dst.as_chunks_mut::<2>().0 {
-                let (sm, exp) = (pair[0], pair[1]);
-                pair[0] = (exp << 7) | (sm & 127);
-                pair[1] = (sm & 128) | (exp >> 1);
-            }
+            crate::simd::join_bf16(planes[0], planes[1], dst);
             Ok(())
         }
         TensorDtype::Fp16 => {
@@ -278,11 +273,4 @@ fn read_bits(buf: &[u8], bit_pos: usize, nbits: usize) -> u8 {
         val |= buf[idx + 1] << (8 - shift);
     }
     val & ((1 << nbits) - 1)
-}
-
-pub(crate) fn split_bf16(raw: &[u8], exp: &mut [u8], sm: &mut [u8]) {
-    crate::simd::split_u16_bytes(raw, exp, sm);
-    for (hi, lo) in exp.iter_mut().zip(sm) {
-        (*hi, *lo) = ((*hi << 1) | (*lo >> 7), (*hi & 128) | (*lo & 127));
-    }
 }

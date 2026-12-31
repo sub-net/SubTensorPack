@@ -50,7 +50,8 @@ fn crc_folding_unaligned_chunks_and_incremental_updates() {
     let bytes = fixture(32777);
     for off in 0..8 {
         for len in [
-            0, 1, 7, 8, 9, 63, 256, 767, 768, 769, 1535, 1536, 1537, 32768,
+            0, 1, 7, 8, 9, 63, 256, 767, 768, 769, 1023, 1024, 1025, 1279, 1280, 1535, 1536, 1537,
+            32768,
         ] {
             let input = &bytes[off..off + len];
             let seed = 0x5bad_f00d;
@@ -197,20 +198,22 @@ fn unpack_all_mx_indices_and_t4_positions() {
     let cfg = MxCodeCfg::PreScale128;
     let bytes = fixture(cfg.qb_stride() + 1);
     let mut qb = bytes[1..].to_vec();
-    for (i, v) in qb[512..4608].iter_mut().enumerate() {
-        *v = i as u8;
-    }
-    let mut data = vec![0; cfg.data_bytes() + 1];
-    let mut scales = vec![0; cfg.scale_bytes()];
-    unpack_mxcode_qblock(&qb, cfg, &mut data[1..], &mut scales).unwrap();
-    for (r, row) in data[1..].as_chunks::<64>().0.iter().enumerate() {
-        for (slot, &col) in MMA_T4_PERM.iter().enumerate() {
-            let id = qb[512 + r * 32 + slot] as usize;
-            let j = col as usize * 2;
-            assert_eq!(row[j..j + 2], qb[2 * id..2 * id + 2]);
+    for max_id in [63, 64, 255] {
+        for (i, v) in qb[512..4608].iter_mut().enumerate() {
+            *v = (i % (max_id + 1)) as u8;
         }
+        let mut data = vec![0; cfg.data_bytes() + 1];
+        let mut scales = vec![0; cfg.scale_bytes()];
+        unpack_mxcode_qblock(&qb, cfg, &mut data[1..], &mut scales).unwrap();
+        for (r, row) in data[1..].as_chunks::<64>().0.iter().enumerate() {
+            for (slot, &col) in MMA_T4_PERM.iter().enumerate() {
+                let id = qb[512 + r * 32 + slot] as usize;
+                let j = col as usize * 2;
+                assert_eq!(row[j..j + 2], qb[2 * id..2 * id + 2]);
+            }
+        }
+        assert_eq!(scales, qb[4608..]);
     }
-    assert_eq!(scales, qb[4608..]);
 }
 
 #[test]
@@ -255,5 +258,47 @@ fn narrow_histogram_falls_back_at_first_mixed_vector() {
             histogram_u8(&data, &mut actual);
             assert_eq!(actual, expected);
         }
+    }
+}
+
+#[test]
+fn interleaved_histogram_handles_sign_and_partial_prefix() {
+    let mut data = fixture(4098);
+    for (i, byte) in data[2..].iter_mut().step_by(2).enumerate() {
+        *byte = 60 | (i as u8 & 3) | ((i as u8 & 4) << 5);
+    }
+    for mixed_at in [None, Some(4096), Some(1026), Some(128)] {
+        if let Some(i) = mixed_at {
+            data[i] ^= 4;
+        }
+        let input = &data[1..];
+        let mut actual = [u64::from(u32::MAX); 256];
+        let mut expected = actual;
+        histogram_u8_scalar(input, &mut expected);
+        histogram_u8(input, &mut actual);
+        assert_eq!(actual, expected);
+    }
+}
+
+#[test]
+fn rans_missing_symbol_escapes_even_after_speculative_writes() {
+    for rare in [1, 16] {
+        let mut freqs = [0; 256];
+        freqs[0] = 4096 - rare;
+        freqs[1] = rare;
+        let table = RansTable::from_freqs(freqs).unwrap();
+        let mut data = vec![0; 4099];
+        for byte in data.iter_mut().step_by(9) {
+            *byte = 1;
+        }
+        let packed = encode_block_vec(&data, &table);
+        assert_eq!(packed, division_reference(&data, &table));
+        let mut decoded = vec![0; data.len()];
+        decode_block(&packed, &table, &mut decoded).unwrap();
+        assert_eq!(decoded, data);
+        data[4097] = 2;
+        let escaped = encode_block_vec(&data, &table);
+        assert_eq!(escaped[0], 0);
+        assert_eq!(&escaped[1..], data);
     }
 }
