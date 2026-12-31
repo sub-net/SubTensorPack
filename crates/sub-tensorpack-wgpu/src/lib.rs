@@ -131,10 +131,17 @@ impl GpuTensorArchive {
             table_words.push(s as u32);
         }
 
+        if header.payload_byte_len > u32::MAX as u64 {
+            return Err(GpuError::Codec(
+                sub_tensorpack_core::TensorError::LimitExceeded,
+            ));
+        }
         let mut idx_words = Vec::with_capacity((header.tile_count as usize) * 2);
         for t in 0..header.tile_count {
             let e = read_tile_entry(stn_bytes, &header, t)?;
-            idx_words.push(e.tile_offset as u32);
+            let off_u32 = u32::try_from(e.tile_offset)
+                .map_err(|_| GpuError::Codec(sub_tensorpack_core::TensorError::LimitExceeded))?;
+            idx_words.push(off_u32);
             idx_words.push(e.tile_len);
         }
 

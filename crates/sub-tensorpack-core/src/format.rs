@@ -363,11 +363,15 @@ impl StnHeader {
         if reserved != 0 {
             return Err(TensorError::NonZeroReserved);
         }
+        let flags = src[7];
+        if (flags & !0x3F) != 0 {
+            return Err(TensorError::NonZeroReserved);
+        }
         let hdr = Self {
             version: src[4],
             codec_mode: CodecMode::from_u8(src[5])?,
             dtype: TensorDtype::from_u8(src[6])?,
-            flags: src[7],
+            flags,
             rank: u32::from_le_bytes([src[8], src[9], src[10], src[11]]),
             dims: [
                 u32::from_le_bytes([src[12], src[13], src[14], src[15]]),

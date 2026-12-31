@@ -149,11 +149,9 @@ pub unsafe extern "C" fn sub_tensorpack_encode(
             ..EncodeOptions::default()
         };
         let input = unsafe { slice::from_raw_parts(raw, raw_len) };
-        let mut encoded = encode_tensor(&spec, input, &opts)?;
-        encoded.shrink_to_fit();
-        let len = encoded.len();
-        let ptr = encoded.as_mut_ptr();
-        std::mem::forget(encoded);
+        let boxed = encode_tensor(&spec, input, &opts)?.into_boxed_slice();
+        let len = boxed.len();
+        let ptr = Box::into_raw(boxed) as *mut u8;
         unsafe {
             *out_ptr = ptr;
             *out_len = len;
@@ -191,11 +189,9 @@ pub unsafe extern "C" fn sub_tensorpack_decode(
     }
     let res = catch_unwind(AssertUnwindSafe(|| {
         let input = unsafe { slice::from_raw_parts(stn, stn_len) };
-        let mut decoded = decode_tensor(input)?;
-        decoded.shrink_to_fit();
-        let len = decoded.len();
-        let ptr = decoded.as_mut_ptr();
-        std::mem::forget(decoded);
+        let boxed = decode_tensor(input)?.into_boxed_slice();
+        let len = boxed.len();
+        let ptr = Box::into_raw(boxed) as *mut u8;
         unsafe {
             *out_ptr = ptr;
             *out_len = len;
@@ -259,13 +255,14 @@ pub unsafe extern "C" fn sub_tensorpack_decode_tile_into(
 }
 
 /// # Safety
-/// `ptr` and `len` must match a buffer previously returned by this library.
+/// `ptr` and `len` must match a boxed slice previously returned by this library.
 #[no_mangle]
 pub unsafe extern "C" fn sub_tensorpack_free(ptr: *mut u8, len: usize) {
     if ptr.is_null() || len == 0 {
         return;
     }
     unsafe {
-        drop(Vec::from_raw_parts(ptr, len, len));
+        let slice_ptr = ptr::slice_from_raw_parts_mut(ptr, len);
+        drop(Box::from_raw(slice_ptr));
     }
 }

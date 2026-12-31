@@ -133,7 +133,7 @@ pub fn fast_turboquant_decode(
         return Err(TensorError::OutputTooSmall);
     }
     let sigma = f32::from_le_bytes([idx[0], idx[1], idx[2], idx[3]]);
-    if !sigma.is_finite() {
+    if !sigma.is_finite() || sigma < 0.0 {
         return Err(TensorError::CorruptStream);
     }
     let padded = dim.next_power_of_two();
