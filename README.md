@@ -6,8 +6,8 @@ Pure-Rust `#![no_std]` + `alloc` codec for neural-network weight tensors, checkp
 
 - **Mode 0 (`LOSSLESS_RANS_TILE`):** GEMM-aligned tile-level 4-way interleaved 32-bit rANS lossless compression (`RANS_L = 1 << 23`, 12-bit normalized CDF table).
 - **Mode 1 (`EXP_MANT_SPLIT`):** Bit-exact exponent-mantissa plane split for `BF16`, `FP16`, `FP8_E4M3`, `FP8_E5M2`, `MXFP4_E2M1`, `INT4`, `INT8`, and `FP32`.
-- **Mode 2 (`MXCODE_VQ`):** Vector quantization to native OCP MXFP4 QBlocks (`PreScale128`, `PreScale64`, `PreScale32`, `PostScale128`, `PostScale64`, plus `PreScale+` scale compression) with direct `u16` codebook reconstruction.
-- **Mode 3 (`FAST_TURBO_KV`):** Multiplier-free online KV and embedding quantization using SplitMix Rademacher signs, an addition/subtraction-only Fast Walsh-Hadamard Transform (FWHT), and scalar Lloyd-Max centroids (`1`, `2`, or `4` bits per coordinate).
+- **Mode 2 (`MXCODE_VQ`):** Exact OCP MXFP4 storage in complete 128-column QBlocks (`PreScale128`, `PreScale64`, `PreScale32`, `PostScale128`, `PostScale64`, plus `PreScale+` scale compression) with direct `u16` codebook reconstruction. The tile length identifies a raw escape when more than 256 vectors, varying PostScale scales or more than 16 PreScale+ scales prevent exact reconstruction. PreScale+ stores 16 scale bytes followed by packed 4-bit indices for compressed tiles. The standalone `pack_mxcode_qblock` API permits lossy quantization.
+- **Mode 3 (`FAST_TURBO_KV`):** Lossy FP32 online KV and embedding quantization using SplitMix Rademacher signs, an addition/subtraction-only Fast Walsh-Hadamard Transform (FWHT), and scalar Lloyd-Max centroids (`1`, `2`, or `4` bits per coordinate). Each tile holds one finite vector of up to 65535 coordinates.
 
 ## Workspace Crates
 

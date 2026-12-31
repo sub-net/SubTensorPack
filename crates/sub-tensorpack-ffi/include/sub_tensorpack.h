@@ -32,7 +32,13 @@ typedef struct SubStnInfo {
 } SubStnInfo;
 
 const char *sub_tensorpack_version(void);
+/* Borrowed thread-local message. Copy before the next operation or thread exit. */
 const char *sub_tensorpack_last_error(void);
+/* All pointers must be non-null, aligned and disjoint. Each buffer must be
+ * live in one allocation with size <= PTRDIFF_MAX. Inputs must be initialized,
+ * outputs exclusively writable. Free successful encode/decode results exactly
+ * once with the returned pointer and length. Mode 3 is lossy FP32. Mode 2
+ * requires packed MXFP4 data followed by block-32 scales (128 x 128 tiles). */
 int32_t sub_tensorpack_info(const uint8_t *stn, size_t stn_len, SubStnInfo *out_info);
 int32_t sub_tensorpack_encode(
     uint8_t codec_mode,

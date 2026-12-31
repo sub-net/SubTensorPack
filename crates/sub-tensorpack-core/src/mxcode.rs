@@ -116,8 +116,56 @@ pub const fn prescale_plus_bytes(cfg: MxCodeCfg) -> usize {
     16 + cfg.scale_bytes().div_ceil(2)
 }
 
+/// Container path. Return false when the tile needs the raw escape.
+pub(crate) fn pack_exact(
+    data: &[u8],
+    scales: &[u8],
+    cfg: MxCodeCfg,
+    plus: bool,
+    out: &mut [u8],
+) -> Result<bool, TensorError> {
+    if cfg.is_postscale() && scales.iter().any(|&s| s != scales[0]) {
+        return Ok(false);
+    }
+    let mut seen = [0u64; 1024];
+    let mut distinct = 0;
+    for pair in data.chunks_exact(2) {
+        let v = u16::from_le_bytes([pair[0], pair[1]]) as usize;
+        let bit = 1u64 << (v % 64);
+        if seen[v / 64] & bit == 0 {
+            seen[v / 64] |= bit;
+            distinct += 1;
+            if distinct > MXCODE_CODEBOOK_LEN {
+                return Ok(false);
+            }
+        }
+    }
+    pack_mxcode_qblock(data, scales, cfg, out)?;
+    if plus {
+        let trailer = &mut out[cfg.qb_stride() - cfg.scale_bytes()..];
+        trailer.fill(0);
+        let (book, indices) = trailer.split_at_mut(16);
+        let mut len = 0;
+        for (i, &scale) in scales.iter().enumerate() {
+            let code = match book[..len].iter().position(|&s| s == scale) {
+                Some(k) => k,
+                None if len == 16 => return Ok(false),
+                None => {
+                    book[len] = scale;
+                    len += 1;
+                    len - 1
+                }
+            };
+            indices[i / 2] |= (code as u8) << ((i % 2) * 4);
+        }
+    }
+    Ok(true)
+}
+
 /// Pack one `[qb_rows, 128]` OCP MXFP4 tile into a 16-byte-aligned MXCode QBlock.
 ///
+/// This standalone quantizer is lossy above 256 distinct vectors or for varying
+/// PostScale scales. Use `encode_tensor` for exact container round trips.
 /// Uses deterministic farthest-first codebook seeding on unique 4-nibble `u16` vectors
 /// (zero RNG drift). Returns exact byte count written (`cfg.qb_stride()`).
 pub fn pack_mxcode_qblock(

@@ -57,12 +57,55 @@ pub extern "C" fn sub_tensorpack_version() -> *const c_char {
     VERSION_CSTR.as_ptr() as *const c_char
 }
 
+/// Thread-local. Copy before the next operation on this thread or thread exit.
 #[no_mangle]
 pub extern "C" fn sub_tensorpack_last_error() -> *const c_char {
     LAST_ERROR.with(|slot| slot.borrow().as_ptr())
 }
 
+// Address checks precede any reference construction. Allocation provenance
+// and actual readable/writable extents remain the caller's responsibility.
+struct Region {
+    start: usize,
+    len: usize,
+    align: usize,
+}
+fn bytes(ptr: *const u8, len: usize) -> Region {
+    Region {
+        start: ptr.addr(),
+        len,
+        align: 1,
+    }
+}
+fn slot<T>(ptr: *mut T) -> Region {
+    Region {
+        start: ptr.addr(),
+        len: size_of::<T>(),
+        align: align_of::<T>(),
+    }
+}
+fn valid(regions: &[Region]) -> bool {
+    for (i, r) in regions.iter().enumerate() {
+        let Some(end) = r.start.checked_add(r.len) else {
+            return false;
+        };
+        if r.len > isize::MAX as usize
+            || !r.start.is_multiple_of(r.align)
+            || regions[..i]
+                .iter()
+                .any(|prev| r.start < prev.start + prev.len && prev.start < end)
+        {
+            set_error("misaligned, overlapping or oversized argument");
+            return false;
+        }
+    }
+    true
+}
+
 /// # Safety
+/// Use separate live allocations or disjoint ranges for the duration of the call.
+/// Outputs must be aligned, writable and exclusively accessible. Each input must
+/// be initialized and readable within one allocation. All lengths fit ptrdiff_t.
 /// `stn` must point to `stn_len` readable bytes, and `out_info` must be valid for writes.
 #[no_mangle]
 pub unsafe extern "C" fn sub_tensorpack_info(
@@ -74,9 +117,14 @@ pub unsafe extern "C" fn sub_tensorpack_info(
         set_error("null pointer argument");
         return SUB_TENSORPACK_ERR_NULL;
     }
+    if !valid(&[bytes(stn, stn_len), slot(out_info)]) {
+        return SUB_TENSORPACK_ERR_ARG;
+    }
     let res = catch_unwind(AssertUnwindSafe(|| {
+        // SAFETY: caller provides live bytes, checked length and disjoint ranges above.
         let bytes = unsafe { slice::from_raw_parts(stn, stn_len) };
         let hdr = read_header(bytes)?;
+        // SAFETY: checked aligned, disjoint slots are writable by caller contract.
         unsafe {
             ptr::write(
                 out_info,
@@ -115,6 +163,9 @@ pub unsafe extern "C" fn sub_tensorpack_info(
 }
 
 /// # Safety
+/// Use separate live allocations or disjoint ranges for the duration of the call.
+/// Outputs must be aligned, writable and exclusively accessible. Each input must
+/// be initialized and readable within one allocation. All lengths fit ptrdiff_t.
 /// `raw` must point to `raw_len` readable bytes; `out_ptr` and `out_len` must be writable.
 #[no_mangle]
 pub unsafe extern "C" fn sub_tensorpack_encode(
@@ -133,6 +184,9 @@ pub unsafe extern "C" fn sub_tensorpack_encode(
         set_error("null pointer argument");
         return SUB_TENSORPACK_ERR_NULL;
     }
+    if !valid(&[bytes(raw, raw_len), slot(out_ptr), slot(out_len)]) {
+        return SUB_TENSORPACK_ERR_ARG;
+    }
     let res = catch_unwind(AssertUnwindSafe(|| {
         let mode = CodecMode::from_u8(codec_mode)?;
         let dt = TensorDtype::from_u8(dtype)?;
@@ -148,10 +202,12 @@ pub unsafe extern "C" fn sub_tensorpack_encode(
             tile_k,
             ..EncodeOptions::default()
         };
+        // SAFETY: caller provides live bytes, checked length and disjoint ranges above.
         let input = unsafe { slice::from_raw_parts(raw, raw_len) };
         let boxed = encode_tensor(&spec, input, &opts)?.into_boxed_slice();
         let len = boxed.len();
         let ptr = Box::into_raw(boxed) as *mut u8;
+        // SAFETY: checked aligned, disjoint slots are writable by caller contract.
         unsafe {
             *out_ptr = ptr;
             *out_len = len;
@@ -175,6 +231,9 @@ pub unsafe extern "C" fn sub_tensorpack_encode(
 }
 
 /// # Safety
+/// Use separate live allocations or disjoint ranges for the duration of the call.
+/// Outputs must be aligned, writable and exclusively accessible. Each input must
+/// be initialized and readable within one allocation. All lengths fit ptrdiff_t.
 /// `stn` must point to `stn_len` readable bytes; `out_ptr` and `out_len` must be writable.
 #[no_mangle]
 pub unsafe extern "C" fn sub_tensorpack_decode(
@@ -187,11 +246,16 @@ pub unsafe extern "C" fn sub_tensorpack_decode(
         set_error("null pointer argument");
         return SUB_TENSORPACK_ERR_NULL;
     }
+    if !valid(&[bytes(stn, stn_len), slot(out_ptr), slot(out_len)]) {
+        return SUB_TENSORPACK_ERR_ARG;
+    }
     let res = catch_unwind(AssertUnwindSafe(|| {
+        // SAFETY: caller provides live bytes, checked length and disjoint ranges above.
         let input = unsafe { slice::from_raw_parts(stn, stn_len) };
         let boxed = decode_tensor(input)?.into_boxed_slice();
         let len = boxed.len();
         let ptr = Box::into_raw(boxed) as *mut u8;
+        // SAFETY: checked aligned, disjoint slots are writable by caller contract.
         unsafe {
             *out_ptr = ptr;
             *out_len = len;
@@ -215,6 +279,9 @@ pub unsafe extern "C" fn sub_tensorpack_decode(
 }
 
 /// # Safety
+/// Use separate live allocations or disjoint ranges for the duration of the call.
+/// Outputs must be aligned, writable and exclusively accessible. Each input must
+/// be initialized and readable within one allocation. All lengths fit ptrdiff_t.
 /// `stn` must be readable for `stn_len` bytes; `dst` writable for `dst_len` bytes.
 #[no_mangle]
 pub unsafe extern "C" fn sub_tensorpack_decode_tile_into(
@@ -229,10 +296,16 @@ pub unsafe extern "C" fn sub_tensorpack_decode_tile_into(
         set_error("null pointer argument");
         return SUB_TENSORPACK_ERR_NULL;
     }
+    if !valid(&[bytes(stn, stn_len), bytes(dst, dst_len), slot(out_written)]) {
+        return SUB_TENSORPACK_ERR_ARG;
+    }
     let res = catch_unwind(AssertUnwindSafe(|| {
+        // SAFETY: caller provides live bytes, checked length and disjoint ranges above.
         let input = unsafe { slice::from_raw_parts(stn, stn_len) };
+        // SAFETY: caller provides live bytes, checked length and disjoint ranges above.
         let output = unsafe { slice::from_raw_parts_mut(dst, dst_len) };
         let written = decode_tile_into(input, tile_idx, output)?;
+        // SAFETY: checked aligned, disjoint slots are writable by caller contract.
         unsafe {
             *out_written = written;
         }
@@ -255,14 +328,69 @@ pub unsafe extern "C" fn sub_tensorpack_decode_tile_into(
 }
 
 /// # Safety
+/// Free only once, with no outstanding references.
 /// `ptr` and `len` must match a boxed slice previously returned by this library.
 #[no_mangle]
 pub unsafe extern "C" fn sub_tensorpack_free(ptr: *mut u8, len: usize) {
     if ptr.is_null() || len == 0 {
         return;
     }
+    if !valid(&[bytes(ptr, len)]) {
+        return;
+    }
+    // SAFETY: caller transfers the original, uniquely owned boxed slice back once.
     unsafe {
         let slice_ptr = ptr::slice_from_raw_parts_mut(ptr, len);
         drop(Box::from_raw(slice_ptr));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn rejects_overlap_alignment_and_invalid_extents_before_dereference() {
+        let mut buf = [0usize; 32];
+        let ptr = buf.as_mut_ptr().cast::<u8>();
+        let mut len = 42usize;
+        // SAFETY: all deliberately invalid regions fail numeric checks before access.
+        unsafe {
+            assert_eq!(
+                sub_tensorpack_decode_tile_into(ptr, 64, 0, ptr.add(63), 32, &mut len),
+                SUB_TENSORPACK_ERR_ARG
+            );
+            assert_eq!(
+                sub_tensorpack_decode_tile_into(ptr, 64, 0, ptr.add(64), 32, ptr.add(64).cast()),
+                SUB_TENSORPACK_ERR_ARG
+            );
+            assert_eq!(
+                sub_tensorpack_info(ptr, 64, ptr.add(65).cast()),
+                SUB_TENSORPACK_ERR_ARG
+            );
+            assert_eq!(
+                sub_tensorpack_decode(ptr, 64, ptr.add(64).cast(), ptr.add(64).cast()),
+                SUB_TENSORPACK_ERR_ARG
+            );
+            assert_eq!(
+                sub_tensorpack_encode(0, 0, 1, 1, 1, 1, ptr, 64, ptr.add(65).cast(), &mut len),
+                SUB_TENSORPACK_ERR_ARG
+            );
+            assert_eq!(
+                sub_tensorpack_decode_tile_into(
+                    ptr,
+                    isize::MAX as usize + 1,
+                    0,
+                    ptr.add(64),
+                    1,
+                    &mut len
+                ),
+                SUB_TENSORPACK_ERR_ARG
+            );
+            assert_eq!(
+                sub_tensorpack_decode_tile_into(ptr, 64, 0, ptr.add(64), usize::MAX, &mut len),
+                SUB_TENSORPACK_ERR_ARG
+            );
+        }
+        assert_eq!(len, 42);
     }
 }

@@ -110,3 +110,73 @@ fn fwht_is_self_inverse_and_turboquant_non_pow2_bounds() {
     let dec = decode_tensor(&enc).unwrap();
     assert_eq!(dec.len(), multi.len());
 }
+
+#[test]
+fn random_access_matches_wrapping_turbo_seed() {
+    let spec = TensorSpec::matrix(TensorDtype::Fp32, 4, 96);
+    let opts = EncodeOptions {
+        codec_mode: CodecMode::FastTurboKv,
+        turbo_seed: u64::MAX,
+        ..Default::default()
+    };
+    let enc = encode_tensor(&spec, &synth_f32_embeddings(4, 96, 7), &opts).unwrap();
+    let dec = decode_tensor(&enc).unwrap();
+    for (i, expected) in dec.chunks_exact(384).enumerate() {
+        let mut tile = [0; 384];
+        sub_tensorpack_core::decode_tile_into(&enc, i as u32, &mut tile).unwrap();
+        assert_eq!(tile, expected);
+    }
+}
+
+#[test]
+fn turbo_rejects_nonfinite_and_stabilizes_extremes() {
+    for v in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        assert!(fast_turboquant_encode(&[v], 2, 5, &mut [0; 5]).is_err());
+    }
+    for v in [f32::MAX, -f32::MAX, 1e30, f32::from_bits(1)] {
+        let mut packed = [0; 68];
+        fast_turboquant_encode(&[v; 128], 4, 5, &mut packed).unwrap();
+        let mut out = [0.0; 128];
+        fast_turboquant_decode(&packed, 128, 4, 5, &mut out).unwrap();
+        assert!(out.iter().all(|v| v.is_finite()));
+        assert!(out.iter().any(|&v| v != 0.0));
+    }
+}
+
+#[test]
+fn mx_exact_scales_plus_and_raw_escape() {
+    use sub_tensorpack_core::{read_header, FLAG_PRESCALE_PLUS};
+    for cfg in [MxCodeCfg::PreScale64, MxCodeCfg::PostScale64] {
+        let spec = TensorSpec {
+            dtype: TensorDtype::Mxfp4E2M1,
+            rank: 2,
+            dims: [1, 1, 64, 128],
+            has_aux_scales: true,
+        };
+        let opts = EncodeOptions {
+            codec_mode: CodecMode::MxCodeVq,
+            mxcode_cfg: cfg,
+            prescale_plus: !cfg.is_postscale(),
+            ..Default::default()
+        };
+        for levels in [1, 8, 17] {
+            let mut raw = vec![0x23; 4352];
+            for (i, v) in raw[4096..].iter_mut().enumerate() {
+                *v = (i % levels) as u8;
+            }
+            let enc = encode_tensor(&spec, &raw, &opts).unwrap();
+            let hdr = read_header(&enc).unwrap();
+            assert_eq!(
+                hdr.flags & FLAG_PRESCALE_PLUS != 0,
+                !cfg.is_postscale() && levels <= 16
+            );
+            let len = match (cfg.is_postscale(), levels) {
+                (true, 1) => cfg.qb_stride(),
+                (false, 1 | 8) => cfg.qb_stride() - 256 + 144,
+                _ => raw.len(),
+            };
+            assert_eq!(hdr.payload_byte_len, len as u64);
+            assert_eq!(decode_tensor(&enc).unwrap(), raw);
+        }
+    }
+}

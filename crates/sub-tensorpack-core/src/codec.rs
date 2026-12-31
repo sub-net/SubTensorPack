@@ -7,9 +7,10 @@ use crate::crc32c::crc32c;
 use crate::error::TensorError;
 use crate::format::{
     CodecMode, StnHeader, TensorDtype, TensorSpec, TileIndexEntry, FLAG_GEMM_TILED,
-    FLAG_HAS_AUX_SCALES, HEADER_BYTES, STN1_VERSION, TILE_INDEX_ENTRY_BYTES,
+    FLAG_HAS_AUX_SCALES, FLAG_PRESCALE_PLUS, HEADER_BYTES, MAX_TILE_PAYLOAD_BYTES, STN1_VERSION,
+    TILE_INDEX_ENTRY_BYTES,
 };
-use crate::mxcode::{mxcode_flags, pack_mxcode_qblock, unpack_mxcode_qblock, MxCodeCfg};
+use crate::mxcode::{mxcode_flags, unpack_mxcode_qblock, MxCodeCfg};
 use crate::plane::{join_planes, plane_count_for, plane_lengths, split_planes};
 use crate::rans::{decode_block, encode_block, RansTable, FREQ_TABLE_BYTES};
 use crate::simd;
@@ -27,7 +28,7 @@ pub struct EncodeOptions {
     pub tile_k: u16,
     /// MXCode configuration used when `codec_mode == CodecMode::MxCodeVq`.
     pub mxcode_cfg: MxCodeCfg,
-    /// Enable `PreScale+` metadata flag on `PreScale` MXCode configs.
+    /// Encode exact PreScale+ scale dictionaries on eligible MXCode tiles.
     pub prescale_plus: bool,
     /// Quantization bits (`1`, `2`, or `4`) for `CodecMode::FastTurboKv`.
     pub turbo_bits: u8,
@@ -56,6 +57,31 @@ pub fn read_header(stn: &[u8]) -> Result<StnHeader, TensorError> {
     if stn.len() < total {
         return Err(TensorError::Truncated);
     }
+    let table = &stn[hdr.table_start()?..hdr.table_end()?];
+    match hdr.codec_mode {
+        CodecMode::FastTurboKv => {
+            let len = fast_turboquant_encoded_len(hdr.dims[3] as usize, table[0])?;
+            if hdr.payload_byte_len != len as u64 * u64::from(hdr.tile_count) {
+                return Err(TensorError::LengthMismatch);
+            }
+        }
+        CodecMode::MxCodeVq => {
+            let cfg = MxCodeCfg::from_u8(table[0])?;
+            let plus = hdr.flags & FLAG_PRESCALE_PLUS != 0;
+            if cfg.qb_rows() != hdr.tile_m as usize
+                || hdr.flags != FLAG_HAS_AUX_SCALES | FLAG_GEMM_TILED | mxcode_flags(cfg, plus)
+            {
+                return Err(TensorError::InvalidShape);
+            }
+            let count = u64::from(hdr.tile_count);
+            if hdr.payload_byte_len < count * mx_stride(cfg, plus) as u64
+                || hdr.payload_byte_len > hdr.raw_byte_len
+            {
+                return Err(TensorError::LengthMismatch);
+            }
+        }
+        _ => {}
+    }
     Ok(hdr)
 }
 
@@ -68,8 +94,14 @@ pub fn read_tile_entry(
     if tile_idx >= hdr.tile_count {
         return Err(TensorError::TileOutOfRange(tile_idx));
     }
-    let off = HEADER_BYTES + (tile_idx as usize) * TILE_INDEX_ENTRY_BYTES;
-    TileIndexEntry::decode(&stn[off..], hdr.payload_byte_len)
+    let off = (tile_idx as usize)
+        .checked_mul(TILE_INDEX_ENTRY_BYTES)
+        .and_then(|n| n.checked_add(HEADER_BYTES))
+        .ok_or(TensorError::LimitExceeded)?;
+    TileIndexEntry::decode(
+        stn.get(off..).ok_or(TensorError::Truncated)?,
+        hdr.payload_byte_len,
+    )
 }
 
 /// Encode a tensor into a complete `STN1` container.
@@ -94,118 +126,136 @@ pub fn encode_tensor(
 pub fn decode_tensor(stn: &[u8]) -> Result<Vec<u8>, TensorError> {
     let hdr = read_header(stn)?;
     verify_padding_zero(stn, &hdr)?;
-    match hdr.codec_mode {
-        CodecMode::LosslessRansTile | CodecMode::ExpMantSplit => decode_lossless_tiled(stn, &hdr),
-        CodecMode::MxCodeVq => decode_mxcode_tensor(stn, &hdr),
-        CodecMode::FastTurboKv => decode_turbo_tensor(stn, &hdr),
-    }
+    decode_tiled(stn, &hdr)
 }
 
-/// Decode one tile (`tile_idx`) from an `STN1` container into `dst`.
-///
-/// For lossless modes, `dst` receives the packed raw bytes of the tile (padded to
-/// `[tile_m, tile_k]` only for non-multiple edges, exact byte size matching tile bounds).
-/// Returns the number of bytes written to `dst`.
+/// Decode one tile without padding, including its auxiliary scales when present.
 pub fn decode_tile_into(stn: &[u8], tile_idx: u32, dst: &mut [u8]) -> Result<usize, TensorError> {
     let hdr = read_header(stn)?;
     verify_padding_zero(stn, &hdr)?;
-    let entry = read_tile_entry(stn, &hdr, tile_idx)?;
-    let ps = hdr.payload_start()?;
-    let t_start = ps
-        .checked_add(entry.tile_offset as usize)
-        .ok_or(TensorError::LimitExceeded)?;
-    let t_end = t_start
-        .checked_add(entry.tile_len as usize)
-        .ok_or(TensorError::LimitExceeded)?;
-    let tile_bytes = &stn[t_start..t_end];
-    if crc32c(tile_bytes) != entry.tile_crc32c {
-        return Err(TensorError::TileCrcMismatch(tile_idx));
+    let tile = checked_tile(stn, &hdr, tile_idx)?;
+    Decoder::new(stn, &hdr)?.decode(&hdr, tile_idx, tile, dst)
+}
+
+/// Validate the index and payload before allocating exactly one tile (also on wasm32).
+pub fn decode_tile(stn: &[u8], tile_idx: u32) -> Result<Vec<u8>, TensorError> {
+    let hdr = read_header(stn)?;
+    verify_padding_zero(stn, &hdr)?;
+    let tile = checked_tile(stn, &hdr, tile_idx)?;
+    let mut decoder = Decoder::new(stn, &hdr)?;
+    let mut dst = zeroed(tile_raw_bytes(&hdr, tile_idx)? as u64)?;
+    decoder.decode(&hdr, tile_idx, tile, &mut dst)?;
+    Ok(dst)
+}
+
+fn zeroed(len: u64) -> Result<Vec<u8>, TensorError> {
+    let n = usize::try_from(len).map_err(|_| TensorError::LimitExceeded)?;
+    let mut buf = Vec::new();
+    buf.try_reserve_exact(n)
+        .map_err(|_| TensorError::LimitExceeded)?;
+    buf.resize(n, 0);
+    Ok(buf)
+}
+
+fn checked_tile<'a>(stn: &'a [u8], hdr: &StnHeader, idx: u32) -> Result<&'a [u8], TensorError> {
+    let entry = read_tile_entry(stn, hdr, idx)?;
+    let start = hdr.payload_start()? + entry.tile_offset as usize;
+    let tile = &stn[start..start + entry.tile_len as usize];
+    if tile.is_empty() {
+        return Err(TensorError::Truncated);
+    }
+    if crc32c(tile) != entry.tile_crc32c {
+        return Err(TensorError::TileCrcMismatch(idx));
+    }
+    Ok(tile)
+}
+
+struct Decoder<'a> {
+    table: &'a [u8],
+    rans: Vec<RansTable>,
+    planes: Vec<Vec<u8>>,
+    floats: Vec<f32>,
+}
+
+impl<'a> Decoder<'a> {
+    fn new(stn: &'a [u8], hdr: &StnHeader) -> Result<Self, TensorError> {
+        let table = &stn[hdr.table_start()?..hdr.table_end()?];
+        let rans = table
+            .chunks_exact(FREQ_TABLE_BYTES)
+            .map(RansTable::decode_freqs)
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(Self {
+            table,
+            planes: vec![Vec::new(); rans.len()],
+            rans,
+            floats: Vec::new(),
+        })
     }
 
-    match hdr.codec_mode {
-        CodecMode::LosslessRansTile => {
-            let table_start = hdr.table_start()?;
-            let table = RansTable::decode_freqs(&stn[table_start..])?;
-            let raw_tile_len = tile_raw_bytes(&hdr, tile_idx)?;
-            if dst.len() < raw_tile_len {
-                return Err(TensorError::OutputTooSmall);
+    fn decode(
+        &mut self,
+        hdr: &StnHeader,
+        idx: u32,
+        tile: &[u8],
+        dst: &mut [u8],
+    ) -> Result<usize, TensorError> {
+        let n = tile_raw_bytes(hdr, idx)?;
+        let dst = dst.get_mut(..n).ok_or(TensorError::OutputTooSmall)?;
+        match hdr.codec_mode {
+            CodecMode::LosslessRansTile => {
+                if decode_block(tile, &self.rans[0], dst)? != tile.len() {
+                    return Err(TensorError::CorruptStream);
+                }
             }
-            let used = decode_block(tile_bytes, &table, &mut dst[..raw_tile_len])?;
-            if used != tile_bytes.len() {
-                return Err(TensorError::CorruptStream);
+            CodecMode::ExpMantSplit => {
+                let aux = hdr.flags & FLAG_HAS_AUX_SCALES != 0;
+                let mut cursor = 0;
+                for (p, len) in plane_lengths(n, hdr.dtype, aux).into_iter().enumerate() {
+                    self.planes[p].resize(len, 0);
+                    cursor += decode_block(&tile[cursor..], &self.rans[p], &mut self.planes[p])?;
+                }
+                if cursor != tile.len() {
+                    return Err(TensorError::CorruptStream);
+                }
+                let refs: Vec<_> = self.planes.iter().map(Vec::as_slice).collect();
+                join_planes(&refs, hdr.dtype, aux, dst)?;
             }
-            Ok(raw_tile_len)
+            CodecMode::MxCodeVq => {
+                let cfg = MxCodeCfg::from_u8(self.table[0])?;
+                let plus = hdr.flags & FLAG_PRESCALE_PLUS != 0;
+                if tile.len() == n {
+                    dst.copy_from_slice(tile);
+                } else if tile.len() == mx_stride(cfg, plus) {
+                    let (data, scales) = dst.split_at_mut(cfg.data_bytes());
+                    if plus {
+                        let base = cfg.qb_stride() - cfg.scale_bytes();
+                        let mut qb = vec![0; cfg.qb_stride()];
+                        qb[..base].copy_from_slice(&tile[..base]);
+                        crate::decompress_scales_prescale_plus(&tile[base..], &mut qb[base..])?;
+                        unpack_mxcode_qblock(&qb, cfg, data, scales)?;
+                    } else {
+                        unpack_mxcode_qblock(tile, cfg, data, scales)?;
+                    }
+                } else {
+                    return Err(TensorError::LengthMismatch);
+                }
+            }
+            CodecMode::FastTurboKv => {
+                let bits = self.table[0];
+                let seed = u64::from_le_bytes(self.table[1..].try_into().unwrap())
+                    .wrapping_add(idx.into());
+                let dim = n / 4;
+                if tile.len() != fast_turboquant_encoded_len(dim, bits)? {
+                    return Err(TensorError::LengthMismatch);
+                }
+                self.floats.resize(dim, 0.0);
+                fast_turboquant_decode(tile, dim, bits, seed, &mut self.floats)?;
+                for (chunk, v) in dst.chunks_exact_mut(4).zip(&self.floats) {
+                    chunk.copy_from_slice(&v.to_le_bytes());
+                }
+            }
         }
-        CodecMode::ExpMantSplit => {
-            let has_aux = (hdr.flags & FLAG_HAS_AUX_SCALES) != 0;
-            let pcount = plane_count_for(hdr.dtype, has_aux);
-            let table_start = hdr.table_start()?;
-            if (hdr.table_len as usize) != pcount * FREQ_TABLE_BYTES {
-                return Err(TensorError::CorruptStream);
-            }
-            let raw_tile_len = tile_raw_bytes(&hdr, tile_idx)?;
-            if dst.len() < raw_tile_len {
-                return Err(TensorError::OutputTooSmall);
-            }
-            let plens = plane_lengths(raw_tile_len, hdr.dtype, has_aux);
-            let mut decoded_planes: Vec<Vec<u8>> = Vec::with_capacity(pcount);
-            let mut cursor = 0usize;
-            for (p, &plen) in plens.iter().enumerate() {
-                let table = RansTable::decode_freqs(&stn[table_start + p * FREQ_TABLE_BYTES..])?;
-                let mut pbuf = vec![0u8; plen];
-                let used = decode_block(&tile_bytes[cursor..], &table, &mut pbuf)?;
-                cursor += used;
-                decoded_planes.push(pbuf);
-            }
-            if cursor != tile_bytes.len() {
-                return Err(TensorError::CorruptStream);
-            }
-            let refs: Vec<&[u8]> = decoded_planes.iter().map(|v| v.as_slice()).collect();
-            join_planes(&refs, hdr.dtype, has_aux, &mut dst[..raw_tile_len])?;
-            Ok(raw_tile_len)
-        }
-        CodecMode::MxCodeVq => {
-            let table_start = hdr.table_start()?;
-            if hdr.table_len < 1 {
-                return Err(TensorError::CorruptStream);
-            }
-            let cfg = MxCodeCfg::from_u8(stn[table_start])?;
-            let need = cfg.data_bytes() + cfg.scale_bytes();
-            if dst.len() < need {
-                return Err(TensorError::OutputTooSmall);
-            }
-            let (out_data, out_scales) = dst[..need].split_at_mut(cfg.data_bytes());
-            unpack_mxcode_qblock(tile_bytes, cfg, out_data, out_scales)?;
-            Ok(need)
-        }
-        CodecMode::FastTurboKv => {
-            let table_start = hdr.table_start()?;
-            if hdr.table_len < 9 {
-                return Err(TensorError::CorruptStream);
-            }
-            let bits = stn[table_start];
-            let seed = u64::from_le_bytes([
-                stn[table_start + 1],
-                stn[table_start + 2],
-                stn[table_start + 3],
-                stn[table_start + 4],
-                stn[table_start + 5],
-                stn[table_start + 6],
-                stn[table_start + 7],
-                stn[table_start + 8],
-            ]);
-            let dim = hdr.dims[3] as usize;
-            let need_bytes = dim.checked_mul(4).ok_or(TensorError::LimitExceeded)?;
-            if dst.len() < need_bytes {
-                return Err(TensorError::OutputTooSmall);
-            }
-            let mut tmp = vec![0.0f32; dim];
-            fast_turboquant_decode(tile_bytes, dim, bits, seed, &mut tmp)?;
-            for (i, &v) in tmp.iter().enumerate() {
-                dst[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
-            }
-            Ok(need_bytes)
-        }
+        Ok(n)
     }
 }
 
@@ -217,6 +267,16 @@ pub fn extract_tile_raw(
     tile_k: u16,
     tile_idx: u32,
 ) -> Result<Vec<u8>, TensorError> {
+    if raw.len() as u64 != spec.validate_and_raw_len()? {
+        return Err(TensorError::LengthMismatch);
+    }
+    if tile_m == 0
+        || tile_k == 0
+        || (spec.dtype.byte_width().is_none() && !tile_k.is_multiple_of(2))
+        || (spec.has_aux_scales && !tile_k.is_multiple_of(32))
+    {
+        return Err(TensorError::InvalidShape);
+    }
     let rows = spec.dims[2] as usize;
     let cols = spec.dims[3] as usize;
     let tm = tile_m as usize;
@@ -225,13 +285,16 @@ pub fn extract_tile_raw(
     let tiles_k = cols.div_ceil(tk);
     let tiles_per_batch = tiles_m * tiles_k;
     let batch = (tile_idx as usize) / tiles_per_batch;
+    if batch >= spec.dims[0] as usize * spec.dims[1] as usize {
+        return Err(TensorError::TileOutOfRange(tile_idx));
+    }
     let rem = (tile_idx as usize) % tiles_per_batch;
     let bm = rem / tiles_k;
     let bk = rem % tiles_k;
     let r0 = bm * tm;
-    let r1 = (r0 + tm).min(rows);
+    let r1 = r0.saturating_add(tm).min(rows);
     let c0 = bk * tk;
-    let c1 = (c0 + tk).min(cols);
+    let c1 = c0.saturating_add(tk).min(cols);
 
     let full_row_data = spec.dtype.row_bytes(spec.dims[3])? as usize;
     let total_rows = (spec.dims[0] as usize) * (spec.dims[1] as usize) * rows;
@@ -301,14 +364,14 @@ fn encode_lossless_tiled(
         payload_byte_len: 0,
     };
     hdr.tile_count = hdr.expected_tile_count()?;
-    hdr.validate()?;
-
     let pcount = if split {
         plane_count_for(spec.dtype, spec.has_aux_scales)
     } else {
         1
     };
 
+    hdr.table_len = (pcount * FREQ_TABLE_BYTES) as u32;
+    hdr.validate()?;
     // Collect tile raw payloads and build global per-plane histograms.
     let mut counts = vec![[0u64; 256]; pcount];
     let mut tiles_data: Vec<Vec<Vec<u8>>> = Vec::with_capacity(hdr.tile_count as usize);
@@ -343,6 +406,9 @@ fn encode_lossless_tiled(
             encode_block(pbuf, &tables[p], &mut payload);
         }
         let len = (payload.len() as u64) - start;
+        if len > MAX_TILE_PAYLOAD_BYTES as u64 {
+            return Err(TensorError::LimitExceeded);
+        }
         let crc = crc32c(&payload[start as usize..]);
         entries.push(TileIndexEntry {
             tile_offset: start,
@@ -357,9 +423,21 @@ fn encode_lossless_tiled(
     assemble_container(&hdr, &entries, &table_bytes, &payload)
 }
 
-fn decode_lossless_tiled(stn: &[u8], hdr: &StnHeader) -> Result<Vec<u8>, TensorError> {
-    let raw_len = usize::try_from(hdr.raw_byte_len).map_err(|_| TensorError::LimitExceeded)?;
-    let mut out = vec![0u8; raw_len];
+fn decode_tiled(stn: &[u8], hdr: &StnHeader) -> Result<Vec<u8>, TensorError> {
+    let mut decoder = Decoder::new(stn, hdr)?;
+    // Reject malformed ranges and repeated/overlapping payloads before expanding anything.
+    let mut offset = 0;
+    for t in 0..hdr.tile_count {
+        let e = read_tile_entry(stn, hdr, t)?;
+        if e.tile_offset != offset || e.tile_len == 0 {
+            return Err(TensorError::CorruptStream);
+        }
+        offset += u64::from(e.tile_len);
+    }
+    if offset != hdr.payload_byte_len {
+        return Err(TensorError::CorruptStream);
+    }
+    let mut out = zeroed(hdr.raw_byte_len)?;
     let rows = hdr.dims[2] as usize;
     let cols = hdr.dims[3] as usize;
     let tm = hdr.tile_m as usize;
@@ -377,16 +455,16 @@ fn decode_lossless_tiled(stn: &[u8], hdr: &StnHeader) -> Result<Vec<u8>, TensorE
         if scratch.len() < need {
             scratch.resize(need, 0);
         }
-        decode_tile_into(stn, t, &mut scratch[..need])?;
+        decoder.decode(hdr, t, checked_tile(stn, hdr, t)?, &mut scratch[..need])?;
 
         let batch = (t as usize) / tiles_per_batch;
         let rem = (t as usize) % tiles_per_batch;
         let bm = rem / tiles_k;
         let bk = rem % tiles_k;
         let r0 = bm * tm;
-        let r1 = (r0 + tm).min(rows);
+        let r1 = r0.saturating_add(tm).min(rows);
         let c0 = bk * tk;
-        let c1 = (c0 + tk).min(cols);
+        let c1 = c0.saturating_add(tk).min(cols);
 
         if has_aux {
             let data_region_len = total_rows * full_row_data;
@@ -456,61 +534,45 @@ fn encode_mxcode_tensor(
     hdr.validate()?;
 
     let table_bytes = [cfg as u8];
-    let stride = cfg.qb_stride();
-    let mut payload = vec![0u8; (hdr.tile_count as usize) * stride];
+    if opts.prescale_plus && cfg.is_postscale() {
+        return Err(TensorError::InvalidArgument);
+    }
+    let mut payload = Vec::new();
     let mut entries = Vec::with_capacity(hdr.tile_count as usize);
+    let mut qb = vec![0; cfg.qb_stride()];
+    let mut used_plus = false;
     for t in 0..hdr.tile_count {
-        let tr = extract_tile_raw(spec, raw, hdr.tile_m, 128, t)?;
+        let tr = extract_tile_raw(spec, raw, hdr.tile_m, hdr.tile_k, t)?;
         let (data, scales) = tr.split_at(cfg.data_bytes());
-        let off = (t as usize) * stride;
-        pack_mxcode_qblock(data, scales, cfg, &mut payload[off..off + stride])?;
+        let off = payload.len();
+        // Raw tiles have a distinct length for every configuration. Never
+        // silently substitute a nearest centroid or median scale in a container.
+        if crate::mxcode::pack_exact(data, scales, cfg, opts.prescale_plus, &mut qb)? {
+            payload.extend_from_slice(&qb[..mx_stride(cfg, opts.prescale_plus)]);
+            used_plus |= opts.prescale_plus;
+        } else {
+            payload.extend_from_slice(&tr);
+        }
         entries.push(TileIndexEntry {
             tile_offset: off as u64,
-            tile_len: stride as u32,
-            tile_crc32c: crc32c(&payload[off..off + stride]),
+            tile_len: (payload.len() - off) as u32,
+            tile_crc32c: crc32c(&payload[off..]),
         });
+    }
+    if !used_plus {
+        hdr.flags &= !FLAG_PRESCALE_PLUS;
     }
     hdr.payload_byte_len = payload.len() as u64;
     hdr.validate()?;
     assemble_container(&hdr, &entries, &table_bytes, &payload)
 }
 
-fn decode_mxcode_tensor(stn: &[u8], hdr: &StnHeader) -> Result<Vec<u8>, TensorError> {
-    let raw_len = usize::try_from(hdr.raw_byte_len).map_err(|_| TensorError::LimitExceeded)?;
-    let mut out = vec![0u8; raw_len];
-    let rows = hdr.dims[2] as usize;
-    let cols = hdr.dims[3] as usize;
-    let tm = hdr.tile_m as usize;
-    let tk = 128usize;
-    let tiles_m = rows / tm;
-    let tiles_k = cols / tk;
-    let tiles_per_batch = tiles_m * tiles_k;
-    let full_row_data = cols / 2;
-    let full_row_scales = cols / 32;
-    let total_rows = (hdr.dims[0] as usize) * (hdr.dims[1] as usize) * rows;
-    let data_region_len = total_rows * full_row_data;
-    let row_d = tk / 2;
-    let row_s = tk / 32;
-    let mut scratch = vec![0u8; tm * (row_d + row_s)];
-
-    for t in 0..hdr.tile_count {
-        decode_tile_into(stn, t, &mut scratch)?;
-        let batch = (t as usize) / tiles_per_batch;
-        let rem = (t as usize) % tiles_per_batch;
-        let bm = rem / tiles_k;
-        let bk = rem % tiles_k;
-        let r0 = bm * tm;
-        let c0 = bk * tk;
-        for dr in 0..tm {
-            let gr = batch * rows + r0 + dr;
-            let dst_d = gr * full_row_data + c0 / 2;
-            out[dst_d..dst_d + row_d].copy_from_slice(&scratch[dr * row_d..(dr + 1) * row_d]);
-            let dst_s = data_region_len + gr * full_row_scales + c0 / 32;
-            let src_s = tm * row_d + dr * row_s;
-            out[dst_s..dst_s + row_s].copy_from_slice(&scratch[src_s..src_s + row_s]);
-        }
+fn mx_stride(cfg: MxCodeCfg, plus: bool) -> usize {
+    if plus {
+        cfg.qb_stride() - cfg.scale_bytes() + crate::prescale_plus_bytes(cfg)
+    } else {
+        cfg.qb_stride()
     }
-    Ok(out)
 }
 
 fn encode_turbo_tensor(
@@ -523,6 +585,9 @@ fn encode_turbo_tensor(
     }
     let dim = spec.dims[3] as usize;
     let n_vecs = (spec.dims[0] as usize) * (spec.dims[1] as usize) * (spec.dims[2] as usize);
+    if n_vecs > crate::MAX_TILES as usize || dim > u16::MAX as usize {
+        return Err(TensorError::LimitExceeded);
+    }
     let enc_len = fast_turboquant_encoded_len(dim, opts.turbo_bits)?;
     let mut table_bytes = vec![0u8; 9];
     table_bytes[0] = opts.turbo_bits;
@@ -559,7 +624,7 @@ fn encode_turbo_tensor(
         rank: spec.rank,
         dims: spec.dims,
         tile_m: 1,
-        tile_k: dim.min(u16::MAX as usize) as u16,
+        tile_k: dim as u16,
         tile_count: n_vecs as u32,
         table_len: table_bytes.len() as u32,
         raw_byte_len: raw.len() as u64,
@@ -567,48 +632,6 @@ fn encode_turbo_tensor(
     };
     hdr.validate()?;
     assemble_container(&hdr, &entries, &table_bytes, &payload)
-}
-
-fn decode_turbo_tensor(stn: &[u8], hdr: &StnHeader) -> Result<Vec<u8>, TensorError> {
-    let table_start = hdr.table_start()?;
-    if hdr.table_len < 9 {
-        return Err(TensorError::CorruptStream);
-    }
-    let bits = stn[table_start];
-    let base_seed = u64::from_le_bytes([
-        stn[table_start + 1],
-        stn[table_start + 2],
-        stn[table_start + 3],
-        stn[table_start + 4],
-        stn[table_start + 5],
-        stn[table_start + 6],
-        stn[table_start + 7],
-        stn[table_start + 8],
-    ]);
-    let dim = hdr.dims[3] as usize;
-    let n_vecs = hdr.tile_count as usize;
-    let raw_len = n_vecs
-        .checked_mul(dim)
-        .and_then(|v| v.checked_mul(4))
-        .ok_or(TensorError::LimitExceeded)?;
-    let mut out = vec![0u8; raw_len];
-    let mut tmp = vec![0.0f32; dim];
-    let ps = hdr.payload_start()?;
-    for v in 0..n_vecs {
-        let entry = read_tile_entry(stn, hdr, v as u32)?;
-        let t_start = ps + entry.tile_offset as usize;
-        let t_end = t_start + entry.tile_len as usize;
-        let slice = &stn[t_start..t_end];
-        if crc32c(slice) != entry.tile_crc32c {
-            return Err(TensorError::TileCrcMismatch(v as u32));
-        }
-        fast_turboquant_decode(slice, dim, bits, base_seed.wrapping_add(v as u64), &mut tmp)?;
-        let base = v * dim * 4;
-        for (i, &val) in tmp.iter().enumerate() {
-            out[base + i * 4..base + i * 4 + 4].copy_from_slice(&val.to_le_bytes());
-        }
-    }
-    Ok(out)
 }
 
 fn assemble_container(
@@ -619,7 +642,9 @@ fn assemble_container(
 ) -> Result<Vec<u8>, TensorError> {
     let total = hdr.total_bytes()?;
     let pad = hdr.alignment_pad_len()?;
-    let mut out = Vec::with_capacity(total);
+    let mut out = Vec::new();
+    out.try_reserve_exact(total)
+        .map_err(|_| TensorError::LimitExceeded)?;
     let mut hbuf = [0u8; HEADER_BYTES];
     hdr.encode(&mut hbuf);
     out.extend_from_slice(&hbuf);
@@ -654,9 +679,9 @@ fn tile_raw_bytes(hdr: &StnHeader, tile_idx: u32) -> Result<usize, TensorError> 
     let bm = rem / tiles_k;
     let bk = rem % tiles_k;
     let r0 = bm * tm;
-    let r1 = (r0 + tm).min(rows);
+    let r1 = r0.saturating_add(tm).min(rows);
     let c0 = bk * tk;
-    let c1 = (c0 + tk).min(cols);
+    let c1 = c0.saturating_add(tk).min(cols);
     let h = r1 - r0;
     let has_aux = (hdr.flags & FLAG_HAS_AUX_SCALES) != 0;
     if has_aux {

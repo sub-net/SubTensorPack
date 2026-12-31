@@ -35,6 +35,9 @@ pub fn fast_turboquant_encoded_len(dim: usize, bits: u8) -> Result<usize, Tensor
     let padded = dim
         .checked_next_power_of_two()
         .ok_or(TensorError::LimitExceeded)?;
+    if padded > crate::MAX_TILE_PAYLOAD_BYTES as usize / 4 {
+        return Err(TensorError::LimitExceeded);
+    }
     let total_bits = padded
         .checked_mul(bits as usize)
         .ok_or(TensorError::LimitExceeded)?;
@@ -83,35 +86,34 @@ pub fn fast_turboquant_encode(
         return Err(TensorError::OutputTooSmall);
     }
     let padded = dim.next_power_of_two();
-    let mut work = vec![0.0f32; padded];
-    let mut rng = seed;
-    for i in 0..dim {
-        let s_neg = (splitmix64(&mut rng) & 1) != 0;
-        let x = vec_f32[i];
-        work[i] = if s_neg { -x } else { x };
+    // Orthogonality preserves energy. Compute RMS before the transform in f64
+    // and normalize first so even a coherent vector of f32::MAX cannot overflow.
+    let mut energy = 0.0f64;
+    for &v in vec_f32 {
+        if !v.is_finite() {
+            return Err(TensorError::InvalidArgument);
+        }
+        energy += f64::from(v) * f64::from(v);
     }
-    // Transform with zero hardware multipliers.
-    fwht_inplace(&mut work);
-
-    // Estimate RMS scale after zero-padding so centroids match unit-Gaussian distribution.
-    let inv_sqrt_d = 1.0f32 / libm::sqrtf(padded as f32);
-    let mut sum_sq = 0.0f64;
-    for v in &mut work {
-        *v *= inv_sqrt_d;
-        sum_sq += (*v as f64) * (*v as f64);
-    }
-    let sigma = libm::sqrtf((sum_sq / padded as f64) as f32);
+    let norm = libm::sqrt(energy);
+    let sigma = (norm / libm::sqrt(padded as f64)) as f32;
     out_idx[0..4].copy_from_slice(&sigma.to_le_bytes());
     let idx_bytes = &mut out_idx[4..need];
     idx_bytes.fill(0);
 
-    if sigma == 0.0 || !sigma.is_finite() {
+    if sigma == 0.0 {
         return Ok(());
     }
-    let inv_sigma = 1.0f32 / sigma;
+    let mut work = vec![0.0f32; padded];
+    let mut rng = seed;
+    let inv_norm = 1.0 / norm;
+    for (dst, &x) in work.iter_mut().zip(vec_f32) {
+        let v = (f64::from(x) * inv_norm) as f32;
+        *dst = if splitmix64(&mut rng) & 1 != 0 { -v } else { v };
+    }
+    fwht_inplace(&mut work);
     for (i, &val) in work.iter().enumerate() {
-        let z = val * inv_sigma;
-        let q = quantize_scalar(z, bits);
+        let q = quantize_scalar(val, bits);
         pack_idx(idx_bytes, i, bits, q);
     }
     Ok(())
@@ -141,7 +143,7 @@ pub fn fast_turboquant_decode(
     let mut work = vec![0.0f32; padded];
     for (i, slot) in work.iter_mut().enumerate() {
         let q = unpack_idx(idx_bytes, i, bits);
-        *slot = dequantize_scalar(q, bits) * sigma;
+        *slot = dequantize_scalar(q, bits);
     }
 
     // Inverse FWHT uses the identical addition/subtraction butterfly.
@@ -151,7 +153,8 @@ pub fn fast_turboquant_decode(
     let mut rng = seed;
     for (i, out) in out_f32.iter_mut().take(dim).enumerate() {
         let s_neg = (splitmix64(&mut rng) & 1) != 0;
-        let val = work[i] * inv_sqrt_d;
+        // Quantization may overshoot the finite f32 range at the extremes.
+        let val = (work[i] * inv_sqrt_d * sigma).clamp(f32::MIN, f32::MAX);
         *out = if s_neg { -val } else { val };
     }
     Ok(())

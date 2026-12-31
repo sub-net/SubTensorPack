@@ -152,6 +152,7 @@ fn rank4_batch_and_mxcode_container_padding() {
         ..EncodeOptions::default()
     };
     let menc = encode_tensor(&mspec, &mraw, &mopts).unwrap();
+    assert_eq!(decode_tensor(&menc).unwrap(), mraw);
     let hdr = read_header(&menc).unwrap();
     assert_eq!(
         hdr.table_start().unwrap(),
@@ -225,4 +226,126 @@ fn adversarial_header_and_tile_rejections() {
     hdr.table_len = MAX_TABLE_BYTES + 1;
     hdr.raw_byte_len = raw.len() as u64;
     assert_eq!(hdr.validate(), Err(TensorError::LimitExceeded));
+}
+
+fn with_header(data: &[u8], change: impl FnOnce(&mut sub_tensorpack_core::StnHeader)) -> Vec<u8> {
+    let mut h = read_header(data).unwrap();
+    change(&mut h);
+    let mut bad = data.to_vec();
+    h.encode((&mut bad[..HEADER_BYTES]).try_into().unwrap());
+    bad
+}
+
+#[test]
+fn turbo_checks_geometry_and_budget_before_allocating() {
+    let spec = TensorSpec::matrix(TensorDtype::Fp32, 4, 96);
+    let opts = EncodeOptions {
+        codec_mode: CodecMode::FastTurboKv,
+        ..Default::default()
+    };
+    let enc = encode_tensor(&spec, &[0; 1536], &opts).unwrap();
+    for bad in [
+        with_header(&enc, |h| h.raw_byte_len = 1),
+        with_header(&enc, |h| {
+            h.dtype = TensorDtype::Int8;
+            h.raw_byte_len = 384;
+        }),
+        with_header(&enc, |h| h.tile_count = 3),
+        with_header(&enc, |h| {
+            h.tile_m = 2;
+            h.tile_count = 2;
+        }),
+        with_header(&enc, |h| {
+            h.tile_k = 48;
+            h.tile_count = 8;
+        }),
+        with_header(&enc, |h| {
+            h.tile_count = 4194304;
+            h.dims[3] = 1048576;
+        }),
+        with_header(&enc, |h| {
+            h.rank = 4;
+            h.dims = [u32::MAX; 4];
+        }),
+        with_header(&enc, |h| {
+            h.dims[2] = 4194304;
+            h.dims[3] = 4096;
+            h.tile_count = 4194304;
+            h.tile_k = 4096;
+            h.raw_byte_len = 1 << 36;
+        }),
+        with_header(&enc, |h| h.table_len = 8),
+        with_header(&enc, |h| h.payload_byte_len -= 1),
+    ] {
+        assert!(decode_tensor(&bad).is_err());
+    }
+    let mut bad = enc.clone();
+    bad[72..76].copy_from_slice(&1u32.to_le_bytes());
+    assert!(decode_tensor(&bad).is_err());
+    let mut bad = enc.clone();
+    bad[128] = 4;
+    assert!(decode_tensor(&bad).is_err());
+}
+
+#[test]
+fn mxcode_rejects_partial_or_inconsistent_qblocks() {
+    let spec = TensorSpec {
+        dtype: TensorDtype::Mxfp4E2M1,
+        rank: 2,
+        dims: [1, 1, 128, 128],
+        has_aux_scales: true,
+    };
+    let opts = EncodeOptions {
+        codec_mode: CodecMode::MxCodeVq,
+        ..Default::default()
+    };
+    let enc = encode_tensor(&spec, &[0; 8704], &opts).unwrap();
+    for bad in [
+        with_header(&enc, |h| {
+            h.dims[2] = 192;
+            h.tile_count = 2;
+            h.raw_byte_len = 13056;
+        }),
+        with_header(&enc, |h| {
+            h.flags &= !1;
+            h.raw_byte_len = 8192;
+        }),
+        with_header(&enc, |h| {
+            h.tile_k = 64;
+            h.tile_count = 2;
+        }),
+        with_header(&enc, |h| {
+            h.dims[3] = 64;
+            h.raw_byte_len = 4352;
+        }),
+        with_header(&enc, |h| h.tile_m = 0),
+        with_header(&enc, |h| h.tile_k = 0),
+    ] {
+        assert!(sub_tensorpack_core::StnHeader::decode(&bad).is_err());
+    }
+    let mut bad = enc.clone();
+    bad[80] = 2;
+    assert!(decode_tensor(&bad).is_err());
+}
+
+#[test]
+fn tile_allocation_is_bounded_and_tables_are_exact() {
+    use sub_tensorpack_core::decode_tile;
+    let spec = TensorSpec::matrix(TensorDtype::Int8, 65, 65);
+    let opts = EncodeOptions {
+        codec_mode: CodecMode::LosslessRansTile,
+        ..Default::default()
+    };
+    let enc = encode_tensor(&spec, &[9; 4225], &opts).unwrap();
+    assert_eq!(decode_tile(&enc, 3).unwrap(), [9]);
+    assert_eq!(decode_tile(&enc, 4), Err(TensorError::TileOutOfRange(4)));
+    assert!(decode_tensor(&with_header(&enc, |h| h.table_len = 511)).is_err());
+    let bad = with_header(&enc, |h| {
+        h.dims = [1, 1, 65535, 65535];
+        h.tile_m = 65535;
+        h.tile_k = 65535;
+        h.tile_count = 1;
+        h.raw_byte_len = 65535 * 65535u64;
+    });
+    assert_eq!(decode_tile(&bad, 0), Err(TensorError::LimitExceeded));
 }

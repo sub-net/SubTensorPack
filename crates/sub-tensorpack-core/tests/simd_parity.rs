@@ -25,3 +25,9 @@ fn simd_helpers_match_scalar_bit_for_bit() {
         assert_eq!(lo_a, lo_b, "split lo mismatch at n={n}");
     }
 }
+
+#[test]
+#[should_panic]
+fn safe_split_checks_release_bounds() {
+    split_u16_bytes(&[0; 64], &mut [0; 32], &mut [0; 1]);
+}

@@ -1,7 +1,7 @@
 //! WebAssembly (`wasm-bindgen`) bindings for `SubTensorPack`.
 
 use sub_tensorpack_core::{
-    decode_tile_into, fast_turboquant_decode, fast_turboquant_encode, fast_turboquant_encoded_len,
+    decode_tile, fast_turboquant_decode, fast_turboquant_encode, fast_turboquant_encoded_len,
     read_header,
 };
 use wasm_bindgen::prelude::*;
@@ -32,14 +32,7 @@ pub fn inspect_header_json(stn: &[u8]) -> Result<String, JsValue> {
 /// Decode one tile (`tile_idx`) from an `STN1` buffer.
 #[wasm_bindgen]
 pub fn decode_tile_u8(stn: &[u8], tile_idx: u32) -> Result<Vec<u8>, JsValue> {
-    let hdr = read_header(stn).map_err(|e| JsValue::from_str(&e.to_string()))?;
-    let max_bytes = usize::try_from(hdr.raw_byte_len)
-        .map_err(|_| JsValue::from_str("raw tensor exceeds wasm32 usize"))?;
-    let mut dst = vec![0u8; max_bytes];
-    let n =
-        decode_tile_into(stn, tile_idx, &mut dst).map_err(|e| JsValue::from_str(&e.to_string()))?;
-    dst.truncate(n);
-    Ok(dst)
+    decode_tile(stn, tile_idx).map_err(|e| JsValue::from_str(&e.to_string()))
 }
 
 /// Encode and decode an `f32` vector with multiplier-free Fast-TurboQuant.

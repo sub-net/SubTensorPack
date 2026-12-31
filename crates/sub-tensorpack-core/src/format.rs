@@ -288,7 +288,7 @@ impl StnHeader {
             has_aux_scales: (self.flags & FLAG_HAS_AUX_SCALES) != 0,
         };
         let expected_raw = spec.validate_and_raw_len()?;
-        if self.codec_mode != CodecMode::FastTurboKv && self.raw_byte_len != expected_raw {
+        if self.raw_byte_len != expected_raw {
             return Err(TensorError::LengthMismatch);
         }
         if self.raw_byte_len > MAX_RAW_BYTES {
@@ -297,15 +297,58 @@ impl StnHeader {
         if self.tile_count > MAX_TILES || self.tile_count == 0 {
             return Err(TensorError::LimitExceeded);
         }
-        if self.codec_mode != CodecMode::FastTurboKv {
-            let expected_tiles = self.expected_tile_count()?;
-            if self.tile_count != expected_tiles {
-                return Err(TensorError::InvalidShape);
-            }
+        if self.tile_count != self.expected_tile_count()? {
+            return Err(TensorError::InvalidShape);
         }
         if self.table_len > MAX_TABLE_BYTES {
             return Err(TensorError::LimitExceeded);
         }
+        let cols = self.dims[3].min(self.tile_k as u32);
+        let row = self.dtype.row_bytes(cols)?
+            + if spec.has_aux_scales {
+                u64::from(cols / 32)
+            } else {
+                0
+            };
+        if row * u64::from(self.dims[2].min(self.tile_m as u32)) > u64::from(MAX_TILE_PAYLOAD_BYTES)
+        {
+            return Err(TensorError::LimitExceeded);
+        }
+        match self.codec_mode {
+            CodecMode::FastTurboKv => {
+                if self.dtype != TensorDtype::Fp32
+                    || self.tile_m != 1
+                    || self.tile_k as u32 != self.dims[3]
+                    || self.table_len != 9
+                    || self.flags != 0
+                {
+                    return Err(TensorError::InvalidShape);
+                }
+            }
+            CodecMode::MxCodeVq => {
+                if self.dtype != TensorDtype::Mxfp4E2M1
+                    || !spec.has_aux_scales
+                    || self.tile_k != 128
+                    || !matches!(self.tile_m, 32 | 64 | 128)
+                    || !self.dims[2].is_multiple_of(self.tile_m.into())
+                    || !self.dims[3].is_multiple_of(128)
+                    || self.table_len != 1
+                {
+                    return Err(TensorError::InvalidShape);
+                }
+            }
+            CodecMode::LosslessRansTile | CodecMode::ExpMantSplit => {
+                let planes = if self.codec_mode == CodecMode::ExpMantSplit {
+                    crate::plane_count_for(self.dtype, spec.has_aux_scales)
+                } else {
+                    1
+                };
+                if self.table_len as usize != planes * crate::FREQ_TABLE_BYTES {
+                    return Err(TensorError::CorruptStream);
+                }
+            }
+        }
+
         if (self.codec_mode == CodecMode::LosslessRansTile
             || self.codec_mode == CodecMode::ExpMantSplit)
             && self.dtype == TensorDtype::Mxfp4E2M1

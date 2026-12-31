@@ -75,26 +75,30 @@ fn cmd_pack(args: &[String]) -> Result<(), String> {
     let (spec, raw, opts) = if has_flag(args, "--synthetic") {
         match mode {
             CodecMode::LosslessRansTile | CodecMode::ExpMantSplit => {
-                let raw = synth_bf16_weights(rows as usize, cols as usize, 0x5A17_0001);
                 let spec = TensorSpec::matrix(TensorDtype::Bf16, rows, cols);
+                spec.validate_and_raw_len().map_err(|e| e.to_string())?;
+                let raw = synth_bf16_weights(rows as usize, cols as usize, 0x5A17_0001);
                 let opts = EncodeOptions {
                     codec_mode: mode,
-                    tile_m: 64.min(rows as u16),
-                    tile_k: 64.min(cols as u16),
+                    tile_m: rows.min(64) as u16,
+                    tile_k: cols.min(64) as u16,
                     ..EncodeOptions::default()
                 };
                 (spec, raw, opts)
             }
             CodecMode::MxCodeVq => {
-                let r = (rows / 128).max(1) * 128;
-                let c = (cols / 128).max(1) * 128;
-                let raw = synth_mxfp4_with_scales(r as usize, c as usize, 0x5A17_0002);
+                if !rows.is_multiple_of(128) || !cols.is_multiple_of(128) {
+                    return Err("MXCode requires multiples of 128".into());
+                }
+                let (r, c) = (rows, cols);
                 let spec = TensorSpec {
                     dtype: TensorDtype::Mxfp4E2M1,
                     rank: 2,
                     dims: [1, 1, r, c],
                     has_aux_scales: true,
                 };
+                spec.validate_and_raw_len().map_err(|e| e.to_string())?;
+                let raw = synth_mxfp4_with_scales(r as usize, c as usize, 0x5A17_0002);
                 let opts = EncodeOptions {
                     codec_mode: CodecMode::MxCodeVq,
                     mxcode_cfg: MxCodeCfg::PreScale128,
@@ -103,8 +107,9 @@ fn cmd_pack(args: &[String]) -> Result<(), String> {
                 (spec, raw, opts)
             }
             CodecMode::FastTurboKv => {
-                let raw = synth_f32_embeddings(rows as usize, cols as usize, 0x5A17_0003);
                 let spec = TensorSpec::matrix(TensorDtype::Fp32, rows, cols);
+                spec.validate_and_raw_len().map_err(|e| e.to_string())?;
+                let raw = synth_f32_embeddings(rows as usize, cols as usize, 0x5A17_0003);
                 let opts = EncodeOptions {
                     codec_mode: CodecMode::FastTurboKv,
                     turbo_bits: 2,
@@ -120,8 +125,8 @@ fn cmd_pack(args: &[String]) -> Result<(), String> {
         let spec = TensorSpec::matrix(dtype, rows, cols);
         let opts = EncodeOptions {
             codec_mode: mode,
-            tile_m: 64.min(rows as u16),
-            tile_k: 64.min(cols as u16),
+            tile_m: rows.min(64) as u16,
+            tile_k: cols.min(64) as u16,
             ..EncodeOptions::default()
         };
         (spec, raw, opts)

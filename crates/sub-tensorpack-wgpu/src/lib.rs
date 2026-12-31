@@ -9,7 +9,8 @@ use std::fmt;
 
 use bytemuck::{Pod, Zeroable};
 use sub_tensorpack_core::{
-    read_header, read_tile_entry, CodecMode, RansTable, StnHeader, FREQ_TABLE_BYTES,
+    crc32c, decode_block, read_header, read_tile_entry, CodecMode, RansTable, StnHeader,
+    TensorError, FREQ_TABLE_BYTES,
 };
 use wgpu::util::DeviceExt;
 
@@ -94,15 +95,69 @@ impl GpuWorkspace {
 
 /// Uploaded `STN1` archive residing in GPU storage buffers.
 pub struct GpuTensorArchive {
-    pub header: StnHeader,
-    pub index_buf: wgpu::Buffer,
-    pub payload_buf: wgpu::Buffer,
-    pub table_buf: wgpu::Buffer,
+    header: StnHeader,
+    index_buf: wgpu::Buffer,
+    payload_buf: wgpu::Buffer,
+    table_buf: wgpu::Buffer,
     pipeline: wgpu::ComputePipeline,
     bgl: wgpu::BindGroupLayout,
 }
 
+// The upload boundary is synchronous. Validate terminal states here so the
+// asynchronous dispatch can never report success for a corrupt archive.
+fn validate_tiles(
+    bytes: &[u8],
+    header: &StnHeader,
+    table: &RansTable,
+) -> Result<Vec<u32>, TensorError> {
+    let [_, _, m, k] = header.dims;
+    let tm = m.min(header.tile_m.into());
+    let tk = k.min(header.tile_k.into());
+    if !m.is_multiple_of(tm) || !k.is_multiple_of(tk) {
+        return Err(TensorError::InvalidShape);
+    }
+    let n = (header.raw_byte_len / u64::from(header.tile_count)) as usize;
+    let mut scratch = Vec::new();
+    let mut index = Vec::with_capacity(header.tile_count as usize * 2);
+    let mut offset = 0;
+    for t in 0..header.tile_count {
+        let e = read_tile_entry(bytes, header, t)?;
+        if e.tile_offset != offset {
+            return Err(TensorError::CorruptStream);
+        }
+        let start = header.payload_start()? + offset as usize;
+        let tile = &bytes[start..start + e.tile_len as usize];
+        if crc32c(tile) != e.tile_crc32c {
+            return Err(TensorError::TileCrcMismatch(t));
+        }
+        match tile.first().copied() {
+            Some(sub_tensorpack_core::TILE_TAG_RAW) if tile.len() == n + 1 => (),
+            Some(sub_tensorpack_core::TILE_TAG_CONST) if tile.len() == 2 => (),
+            Some(sub_tensorpack_core::TILE_TAG_RANS4) => {
+                scratch.resize(n, 0);
+                if decode_block(tile, table, &mut scratch)? != tile.len() {
+                    return Err(TensorError::CorruptStream);
+                }
+            }
+            _ => return Err(TensorError::CorruptStream),
+        }
+        index.extend([
+            u32::try_from(offset).map_err(|_| TensorError::LimitExceeded)?,
+            e.tile_len,
+        ]);
+        offset += u64::from(e.tile_len);
+    }
+    if offset != header.payload_byte_len {
+        return Err(TensorError::CorruptStream);
+    }
+    Ok(index)
+}
+
 impl GpuTensorArchive {
+    pub fn header(&self) -> &StnHeader {
+        &self.header
+    }
+
     /// Upload a `LOSSLESS_RANS_TILE` `STN1` archive to `device`.
     pub fn upload(
         device: &wgpu::Device,
@@ -114,7 +169,7 @@ impl GpuTensorArchive {
             return Err(GpuError::UnsupportedMode(header.codec_mode));
         }
         let table_start = header.table_start()?;
-        if (header.table_len as usize) < FREQ_TABLE_BYTES {
+        if (header.table_len as usize) != FREQ_TABLE_BYTES {
             return Err(GpuError::Codec(
                 sub_tensorpack_core::TensorError::CorruptStream,
             ));
@@ -131,20 +186,18 @@ impl GpuTensorArchive {
             table_words.push(s as u32);
         }
 
-        if header.payload_byte_len > u32::MAX as u64 {
-            return Err(GpuError::Codec(
-                sub_tensorpack_core::TensorError::LimitExceeded,
-            ));
+        let limits = device.limits();
+        let limit = limits
+            .max_buffer_size
+            .min(limits.max_storage_buffer_binding_size.into());
+        if header.payload_byte_len > limit
+            || header.raw_byte_len * 4 > limit
+            || u64::from(header.tile_count) * 8 > limit
+            || header.tile_count.div_ceil(64) > limits.max_compute_workgroups_per_dimension
+        {
+            return Err(TensorError::LimitExceeded.into());
         }
-        let mut idx_words = Vec::with_capacity((header.tile_count as usize) * 2);
-        for t in 0..header.tile_count {
-            let e = read_tile_entry(stn_bytes, &header, t)?;
-            let off_u32 = u32::try_from(e.tile_offset)
-                .map_err(|_| GpuError::Codec(sub_tensorpack_core::TensorError::LimitExceeded))?;
-            idx_words.push(off_u32);
-            idx_words.push(e.tile_len);
-        }
-
+        let idx_words = validate_tiles(stn_bytes, &header, &table)?;
         let ps = header.payload_start()?;
         let payload = &stn_bytes[ps..ps + header.payload_byte_len as usize];
         let mut payload_words = vec![0u32; payload.len().div_ceil(4).max(1)];
@@ -216,6 +269,13 @@ impl GpuTensorArchive {
         raw_tile_bytes: u32,
         dst_buf: &wgpu::Buffer,
     ) -> Result<(), GpuError> {
+        if u64::from(raw_tile_bytes) * u64::from(self.header.tile_count) != self.header.raw_byte_len
+            || dst_buf.size() < self.header.raw_byte_len * 4
+            || dst_buf.size() > u64::from(device.limits().max_storage_buffer_binding_size)
+            || !dst_buf.usage().contains(wgpu::BufferUsages::STORAGE)
+        {
+            return Err(TensorError::InvalidArgument.into());
+        }
         let params = DecodeParams {
             tile_count: self.header.tile_count,
             raw_tile_bytes,
@@ -307,5 +367,40 @@ fn bgl_storage_rw(binding: u32) -> wgpu::BindGroupLayoutEntry {
             min_binding_size: None,
         },
         count: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sub_tensorpack_core::{
+        encode_tensor, EncodeOptions, TensorDtype, TensorSpec, TILE_TAG_RANS4,
+    };
+    #[test]
+    fn upload_rejects_bad_crc_lengths_and_terminal_states() {
+        let raw: Vec<u8> = (0..4096).map(|i| (i % 2) as u8).collect();
+        let opts = EncodeOptions {
+            codec_mode: CodecMode::LosslessRansTile,
+            ..Default::default()
+        };
+        let mut stn =
+            encode_tensor(&TensorSpec::matrix(TensorDtype::Int8, 64, 64), &raw, &opts).unwrap();
+        let hdr = read_header(&stn).unwrap();
+        let table = RansTable::from_bytes(&raw);
+        let ps = hdr.payload_start().unwrap();
+        assert_eq!(stn[ps], TILE_TAG_RANS4);
+        validate_tiles(&stn, &hdr, &table).unwrap();
+        stn[ps + 3] ^= 1;
+        assert_eq!(
+            validate_tiles(&stn, &hdr, &table),
+            Err(TensorError::TileCrcMismatch(0))
+        );
+        for (off, value) in [(1, 0), (1, 1 << 24), (17, u32::MAX), (17, 0)] {
+            let mut bad = stn.clone();
+            bad[ps + off..ps + off + 4].copy_from_slice(&value.to_le_bytes());
+            let crc = crc32c(&bad[ps..]);
+            bad[76..80].copy_from_slice(&crc.to_le_bytes());
+            assert!(validate_tiles(&bad, &hdr, &table).is_err());
+        }
     }
 }

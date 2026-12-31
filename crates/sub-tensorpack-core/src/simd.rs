@@ -57,11 +57,11 @@ fn histogram_u8_simd(data: &[u8], counts: &mut [u64; 256]) {
 /// De-interleave 16-bit elements into high-byte and low-byte planes (bit-exact).
 #[inline]
 pub fn split_u16_bytes(src: &[u8], hi: &mut [u8], lo: &mut [u8]) {
-    debug_assert_eq!(src.len(), hi.len() * 2);
-    debug_assert_eq!(hi.len(), lo.len());
+    assert_eq!(src.len(), hi.len() * 2);
+    assert_eq!(hi.len(), lo.len());
     #[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "avx2"))]
     {
-        // Safety: guarded by cfg(target_feature = "avx2") and equal slice bounds.
+        // SAFETY: guarded by cfg(target_feature = "avx2") and equal slice bounds.
         unsafe { split_u16_bytes_avx2(src, hi, lo) };
     }
     #[cfg(not(all(feature = "simd", target_arch = "x86_64", target_feature = "avx2")))]
@@ -110,8 +110,8 @@ unsafe fn split_u16_bytes_avx2(src: &[u8], hi: &mut [u8], lo: &mut [u8]) {
 /// Re-interleave high-byte and low-byte planes back into little-endian 16-bit elements.
 #[inline]
 pub fn join_u16_bytes(hi: &[u8], lo: &[u8], dst: &mut [u8]) {
-    debug_assert_eq!(hi.len(), lo.len());
-    debug_assert_eq!(dst.len(), hi.len() * 2);
+    assert_eq!(hi.len(), lo.len());
+    assert_eq!(dst.len(), hi.len() * 2);
     for i in 0..hi.len() {
         dst[i * 2] = lo[i];
         dst[i * 2 + 1] = hi[i];

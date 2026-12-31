@@ -263,7 +263,7 @@ pub fn decode_block(src: &[u8], table: &RansTable, dst: &mut [u8]) -> Result<usi
             for (l, st) in states.iter_mut().enumerate() {
                 let o = 1 + l * 4;
                 *st = u32::from_le_bytes([src[o], src[o + 1], src[o + 2], src[o + 3]]);
-                if *st < RANS_L {
+                if !(RANS_L..(RANS_L << 8)).contains(st) {
                     return Err(TensorError::CorruptStream);
                 }
             }
