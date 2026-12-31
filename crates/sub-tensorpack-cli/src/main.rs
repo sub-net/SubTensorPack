@@ -2,6 +2,7 @@
 
 use std::env;
 use std::fs;
+use std::hint::black_box;
 use std::process::ExitCode;
 use std::time::Instant;
 
@@ -19,7 +20,7 @@ fn usage() {
   sub-tensorpack unpack --input FILE --output RAW
   sub-tensorpack info --input FILE [--json]
   sub-tensorpack verify --input FILE
-  sub-tensorpack bench [--json]"
+  sub-tensorpack bench [--json] [--baseline]"
     );
 }
 
@@ -107,6 +108,9 @@ fn cmd_pack(args: &[String]) -> Result<(), String> {
                 (spec, raw, opts)
             }
             CodecMode::FastTurboKv => {
+                if cols > u16::MAX as u32 || rows > sub_tensorpack_core::MAX_TILES {
+                    return Err("Turbo vector geometry exceeds STN1 limits".into());
+                }
                 let spec = TensorSpec::matrix(TensorDtype::Fp32, rows, cols);
                 spec.validate_and_raw_len().map_err(|e| e.to_string())?;
                 let raw = synth_f32_embeddings(rows as usize, cols as usize, 0x5A17_0003);
@@ -224,7 +228,7 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
     let mut acc = 0usize;
     for _ in 0..iters {
         let dec = decode_tensor(&enc).map_err(|e| e.to_string())?;
-        acc ^= dec.len();
+        acc ^= black_box(dec.as_slice()).len();
     }
     let dec_s = t1.elapsed().as_secs_f64();
     let dec_gb_s = ((bf16.len() * iters as usize) as f64) / dec_s / 1e9;
@@ -232,7 +236,9 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
 
     let fp8 = synth_fp8_e4m3(rows, cols, 0xBEEF_0002);
     let fspec = TensorSpec::matrix(TensorDtype::Fp8E4M3, rows as u32, cols as u32);
+    let fp8_start = Instant::now();
     let fenc = encode_tensor(&fspec, &fp8, &opts).map_err(|e| e.to_string())?;
+    let fp8_enc_ms = fp8_start.elapsed().as_secs_f64() * 1000.;
     let fp8_pct = (fenc.len() as f64) * 100.0 / (fp8.len() as f64);
 
     let mx_cfg = MxCodeCfg::PreScale128;
@@ -245,20 +251,158 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
     let mx_iters = 512usize;
     let t2 = Instant::now();
     for _ in 0..mx_iters {
-        unpack_mxcode_qblock(&qb, mx_cfg, &mut out_d, &mut out_s).map_err(|e| e.to_string())?;
+        unpack_mxcode_qblock(black_box(&qb), mx_cfg, &mut out_d, &mut out_s)
+            .map_err(|e| e.to_string())?;
+        black_box((&out_d, &out_s));
     }
     let mx_s = t2.elapsed().as_secs_f64();
     let mx_gb_s = (((out_d.len() + out_s.len()) * mx_iters) as f64) / mx_s / 1e9;
 
-    if has_flag(args, "--json") {
-        println!(
-            "{{\"bf16_ratio_pct\":{ratio_pct:.2},\"bf16_entropy_bpb\":{ent:.3},\"bf16_enc_ms\":{:.2},\"bf16_dec_gb_s\":{dec_gb_s:.3},\"fp8_ratio_pct\":{fp8_pct:.2},\"mxcode_unpack_gb_s\":{mx_gb_s:.3},\"check\":{acc}}}",
-            enc_s * 1000.0
+    let mut metrics = vec![
+        ("bf16_ratio_pct", format!("{ratio_pct:.2}")),
+        ("bf16_entropy_bpb", format!("{ent:.3}")),
+        ("bf16_enc_ms", format!("{:.2}", enc_s * 1000.)),
+        ("bf16_dec_gb_s", format!("{dec_gb_s:.3}")),
+        ("fp8_ratio_pct", format!("{fp8_pct:.2}")),
+        ("mxcode_unpack_gb_s", format!("{mx_gb_s:.3}")),
+        ("check", acc.to_string()),
+    ];
+    if !has_flag(args, "--baseline") {
+        let throughput = |n: usize, secs: f64| n as f64 / secs.max(1e-9) / 1e9;
+        let mut record = |key: &'static str, value: f64| metrics.push((key, format!("{value:.6}")));
+        record("fp8_enc_ms", fp8_enc_ms);
+        let start = Instant::now();
+        let decoded = decode_tensor(&fenc).map_err(|e| e.to_string())?;
+        record(
+            "fp8_dec_gb_s",
+            throughput(fp8.len(), start.elapsed().as_secs_f64()),
         );
+        if decoded != fp8 {
+            return Err("FP8 round trip failed".into());
+        }
+
+        let fp16: Vec<u8> = bf16
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .flat_map(|&pair| {
+                let v = u16::from_le_bytes(pair);
+                ((v & 0x8000) | ((((v >> 7) & 255) - 112) << 10) | ((v & 127) << 3)).to_le_bytes()
+            })
+            .collect();
+        let turbo = synth_f32_embeddings(512, 128, 0xBB67);
+        for (dt, mode, input, enc_key, dec_key) in [
+            (
+                TensorDtype::Fp16,
+                CodecMode::ExpMantSplit,
+                &fp16,
+                "fp16_enc_ms",
+                "fp16_dec_gb_s",
+            ),
+            (
+                TensorDtype::Bf16,
+                CodecMode::LosslessRansTile,
+                &bf16,
+                "rans_bf16_enc_ms",
+                "rans_bf16_dec_gb_s",
+            ),
+            (
+                TensorDtype::Fp32,
+                CodecMode::FastTurboKv,
+                &turbo,
+                "turbo_enc_ms",
+                "turbo_dec_gb_s",
+            ),
+        ] {
+            let case = TensorSpec::matrix(dt, 512, if dt == TensorDtype::Fp32 { 128 } else { 512 });
+            let opts = EncodeOptions {
+                codec_mode: mode,
+                turbo_bits: 4,
+                ..opts
+            };
+            let start = Instant::now();
+            let encoded = encode_tensor(&case, input, &opts).map_err(|e| e.to_string())?;
+            record(enc_key, start.elapsed().as_secs_f64() * 1000.);
+            let start = Instant::now();
+            let decoded = decode_tensor(&encoded).map_err(|e| e.to_string())?;
+            record(
+                dec_key,
+                throughput(input.len(), start.elapsed().as_secs_f64()),
+            );
+            if mode == CodecMode::FastTurboKv {
+                let mse = input
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .zip(decoded.as_chunks::<4>().0)
+                    .map(|(&a, &b)| {
+                        let delta = f64::from(f32::from_le_bytes(a) - f32::from_le_bytes(b));
+                        delta * delta
+                    })
+                    .sum::<f64>()
+                    / (input.len() / 4) as f64;
+                if !mse.is_finite() || mse > 0.05 {
+                    return Err("TurboQuant MSE exceeded 0.05".into());
+                }
+                record("turbo_mse", mse);
+            } else if decoded != *input {
+                return Err(format!("{mode:?} round trip failed"));
+            }
+        }
+        let diverse = synth_mxfp4_with_scales(128, 128, 123);
+        let (data, scales) = diverse.split_at(mx_cfg.data_bytes());
+        let start = Instant::now();
+        pack_mxcode_qblock(data, scales, mx_cfg, &mut qb).map_err(|e| e.to_string())?;
+        black_box(&qb);
+        record("mxcode_pack_ms", start.elapsed().as_secs_f64() * 1000.);
+        let start = Instant::now();
+        for _ in 0..32 {
+            black_box(sub_tensorpack_core::crc32c(black_box(&bf16)));
+        }
+        record(
+            "crc32c_gb_s",
+            throughput(32 * bf16.len(), start.elapsed().as_secs_f64()),
+        );
+        let start = Instant::now();
+        for _ in 0..32 {
+            let mut bins = [0; 256];
+            sub_tensorpack_core::simd::histogram_u8(black_box(&bf16), &mut bins);
+            black_box(bins);
+        }
+        record(
+            "histogram_gb_s",
+            throughput(32 * bf16.len(), start.elapsed().as_secs_f64()),
+        );
+        let mut vector: Vec<_> = turbo[..512]
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&v| f32::from_le_bytes(v))
+            .collect();
+        let start = Instant::now();
+        for _ in 0..1024 {
+            sub_tensorpack_core::fwht_inplace(black_box(&mut vector));
+            sub_tensorpack_core::fwht_inplace(black_box(&mut vector));
+            for x in &mut vector {
+                *x /= 128.;
+            }
+        }
+        record(
+            "fwht_gb_s",
+            throughput(2048 * 512, start.elapsed().as_secs_f64()),
+        );
+    }
+    if has_flag(args, "--json") {
+        let fields = metrics
+            .iter()
+            .map(|(k, v)| format!(r#""{k}":{v}"#))
+            .collect::<Vec<_>>()
+            .join(",");
+        println!("{{{fields}}}");
     } else {
-        println!("bf16 split: {ratio_pct:.2}% raw (H0={ent:.3} bpb), enc {:.2} ms, dec {dec_gb_s:.3} GB/s", enc_s * 1000.0);
-        println!("fp8  split: {fp8_pct:.2}% raw");
-        println!("mxcode unpack (PRESCALE_128): {mx_gb_s:.3} GB/s");
+        for (k, v) in metrics {
+            println!("{k}  {v}");
+        }
         #[cfg(feature = "gpu")]
         println!(
             "gpu shaders compiled: {}",

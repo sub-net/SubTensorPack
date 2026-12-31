@@ -176,13 +176,13 @@ impl GpuTensorArchive {
         }
         let table = RansTable::decode_freqs(&stn_bytes[table_start..])?;
         let mut table_words = Vec::with_capacity(512 + 4096);
-        for &f in &table.freqs {
+        for &f in table.freqs() {
             table_words.push(f as u32);
         }
-        for &c in &table.cum {
+        for &c in table.cum() {
             table_words.push(c as u32);
         }
-        for &s in &table.slot_to_sym {
+        for s in table.symbols() {
             table_words.push(s as u32);
         }
 

@@ -70,7 +70,9 @@ fn fwht_is_self_inverse_and_turboquant_non_pow2_bounds() {
     let dim = 96usize;
     let raw = synth_f32_embeddings(1, dim, 0x999);
     let vec_f32: Vec<f32> = raw
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
         .collect();
     let mut mses = [0.0f64; 3];
@@ -121,10 +123,10 @@ fn random_access_matches_wrapping_turbo_seed() {
     };
     let enc = encode_tensor(&spec, &synth_f32_embeddings(4, 96, 7), &opts).unwrap();
     let dec = decode_tensor(&enc).unwrap();
-    for (i, expected) in dec.chunks_exact(384).enumerate() {
+    for (i, expected) in dec.as_chunks::<384>().0.iter().enumerate() {
         let mut tile = [0; 384];
         sub_tensorpack_core::decode_tile_into(&enc, i as u32, &mut tile).unwrap();
-        assert_eq!(tile, expected);
+        assert_eq!(&tile, expected);
     }
 }
 

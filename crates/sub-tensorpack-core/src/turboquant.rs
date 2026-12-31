@@ -52,24 +52,14 @@ pub fn fast_turboquant_encoded_len(dim: usize, bits: u8) -> Result<usize, Tensor
 #[inline]
 pub fn fwht_inplace(buf: &mut [f32]) {
     let n = buf.len();
-    debug_assert!(n.is_power_of_two());
-    let mut h = 1usize;
+    assert!(n.is_power_of_two());
+    let mut h = 1;
     while h < n {
-        let step = h << 1;
-        let mut i = 0usize;
-        while i < n {
-            let mut j = i;
-            let end = i + h;
-            while j < end {
-                let a = buf[j];
-                let b = buf[j + h];
-                buf[j] = a + b;
-                buf[j + h] = a - b;
-                j += 1;
-            }
-            i += step;
+        for pair in buf.chunks_exact_mut(2 * h) {
+            let (a, b) = pair.split_at_mut(h);
+            crate::simd::butterfly(a, b);
         }
-        h = step;
+        h *= 2;
     }
 }
 
@@ -79,6 +69,16 @@ pub fn fast_turboquant_encode(
     bits: u8,
     seed: u64,
     out_idx: &mut [u8],
+) -> Result<(), TensorError> {
+    encode_with_work(vec_f32, bits, seed, out_idx, &mut Vec::new())
+}
+
+pub(crate) fn encode_with_work(
+    vec_f32: &[f32],
+    bits: u8,
+    seed: u64,
+    out_idx: &mut [u8],
+    work: &mut Vec<f32>,
 ) -> Result<(), TensorError> {
     let dim = vec_f32.len();
     let need = fast_turboquant_encoded_len(dim, bits)?;
@@ -104,14 +104,15 @@ pub fn fast_turboquant_encode(
     if sigma == 0.0 {
         return Ok(());
     }
-    let mut work = vec![0.0f32; padded];
+    work.resize(padded, 0.0);
+    work[dim..].fill(0.0);
     let mut rng = seed;
     let inv_norm = 1.0 / norm;
     for (dst, &x) in work.iter_mut().zip(vec_f32) {
         let v = (f64::from(x) * inv_norm) as f32;
         *dst = if splitmix64(&mut rng) & 1 != 0 { -v } else { v };
     }
-    fwht_inplace(&mut work);
+    fwht_inplace(work);
     for (i, &val) in work.iter().enumerate() {
         let q = quantize_scalar(val, bits);
         pack_idx(idx_bytes, i, bits, q);
@@ -127,6 +128,17 @@ pub fn fast_turboquant_decode(
     seed: u64,
     out_f32: &mut [f32],
 ) -> Result<(), TensorError> {
+    decode_with_work(idx, dim, bits, seed, out_f32, &mut Vec::new())
+}
+
+pub(crate) fn decode_with_work(
+    idx: &[u8],
+    dim: usize,
+    bits: u8,
+    seed: u64,
+    out_f32: &mut [f32],
+    work: &mut Vec<f32>,
+) -> Result<(), TensorError> {
     let need = fast_turboquant_encoded_len(dim, bits)?;
     if idx.len() < need {
         return Err(TensorError::Truncated);
@@ -140,14 +152,14 @@ pub fn fast_turboquant_decode(
     }
     let padded = dim.next_power_of_two();
     let idx_bytes = &idx[4..need];
-    let mut work = vec![0.0f32; padded];
+    work.resize(padded, 0.0);
     for (i, slot) in work.iter_mut().enumerate() {
         let q = unpack_idx(idx_bytes, i, bits);
         *slot = dequantize_scalar(q, bits);
     }
 
     // Inverse FWHT uses the identical addition/subtraction butterfly.
-    fwht_inplace(&mut work);
+    fwht_inplace(work);
 
     let inv_sqrt_d = 1.0f32 / libm::sqrtf(padded as f32);
     let mut rng = seed;

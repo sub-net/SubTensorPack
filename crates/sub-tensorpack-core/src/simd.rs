@@ -1,119 +1,247 @@
-//! Optional SIMD acceleration hooks guaranteed bit-exact with scalar code.
-//!
-//! When the `simd` feature is disabled, the crate enforces `#![forbid(unsafe_code)]`.
+//! Runtime x86 dispatch with std. Bare-metal builds only use target features.
+//! No vector code is compiled on soft-float x86 or without the simd feature.
 
-/// Accumulate a 256-bin byte histogram into `counts`.
-#[inline]
-pub fn histogram_u8(data: &[u8], counts: &mut [u64; 256]) {
-    #[cfg(feature = "simd")]
-    {
-        histogram_u8_simd(data, counts);
-    }
-    #[cfg(not(feature = "simd"))]
-    {
-        histogram_u8_scalar(data, counts);
-    }
+#[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
+macro_rules! available {
+    ($feature:tt) => {{
+        #[cfg(feature = "std")]
+        {
+            std::is_x86_feature_detected!($feature)
+        }
+        #[cfg(not(feature = "std"))]
+        {
+            cfg!(target_feature = $feature)
+        }
+    }};
 }
 
-#[inline]
+#[cfg(all(feature = "simd", target_arch = "aarch64", target_feature = "neon"))]
+mod neon;
+#[cfg(all(feature = "simd", target_arch = "wasm32", target_feature = "simd128"))]
+mod wasm;
+#[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
+mod x86;
+
+// Backends consume whole vectors and leave the tail to the same scalar code.
+macro_rules! backend {
+    ($name:ident($($arg:expr),*)) => {{
+        #[cfg(all(feature="simd",target_arch="x86_64",target_feature="sse2"))]
+        {x86::$name($($arg),*)}
+        #[cfg(all(feature="simd",target_arch="aarch64",target_feature="neon"))]
+        {neon::$name($($arg),*)}
+        #[cfg(all(feature="simd",target_arch="wasm32",target_feature="simd128"))]
+        {wasm::$name($($arg),*)}
+        #[cfg(not(all(feature="simd",any(
+            all(target_arch="x86_64",target_feature="sse2"),
+            all(target_arch="aarch64",target_feature="neon"),
+            all(target_arch="wasm32",target_feature="simd128")
+        ))))]
+        {0usize}
+    }};
+}
+
 pub fn histogram_u8_scalar(data: &[u8], counts: &mut [u64; 256]) {
-    let mut c0 = [0u64; 256];
-    let mut c1 = [0u64; 256];
-    let mut i = 0usize;
-    while i + 2 <= data.len() {
-        c0[data[i] as usize] += 1;
-        c1[data[i + 1] as usize] += 1;
-        i += 2;
-    }
-    if i < data.len() {
-        c0[data[i] as usize] += 1;
-    }
-    for s in 0..256 {
-        counts[s] += c0[s] + c1[s];
+    for &byte in data {
+        counts[byte as usize] += 1;
     }
 }
 
-#[cfg(feature = "simd")]
-fn histogram_u8_simd(data: &[u8], counts: &mut [u64; 256]) {
-    let mut c0 = [0u64; 256];
-    let mut c1 = [0u64; 256];
-    let mut c2 = [0u64; 256];
-    let mut c3 = [0u64; 256];
-    let mut chunks = data.chunks_exact(4);
-    for ch in &mut chunks {
-        c0[ch[0] as usize] += 1;
-        c1[ch[1] as usize] += 1;
-        c2[ch[2] as usize] += 1;
-        c3[ch[3] as usize] += 1;
+/// Stripe independent counters to break dependency chains on frequent symbols.
+/// Use bounded batches so 32-bit local counters cannot overflow.
+pub fn histogram_u8(data: &[u8], counts: &mut [u64; 256]) {
+    #[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
+    let data = if data.len() >= 256
+        && available!("avx512f")
+        && available!("avx512bw")
+        && available!("popcnt")
+    {
+        // SAFETY: features checked, input contains at least 256 bytes.
+        // Shared input and exclusive counts do not overlap.
+        let n = unsafe { x86::narrow_histogram(data, counts) };
+        &data[n..]
+    } else {
+        data
+    };
+    if data.len() < 256 {
+        return histogram_u8_scalar(data, counts);
     }
-    for &b in chunks.remainder() {
-        c0[b as usize] += 1;
-    }
-    for s in 0..256 {
-        counts[s] += c0[s] + c1[s] + c2[s] + c3[s];
+    for batch in data.chunks(1 << 28) {
+        let mut bins = [[0u32; 256]; 4];
+        let (chunks, tail) = batch.as_chunks::<4>();
+        for b in chunks {
+            bins[0][b[0] as usize] += 1;
+            bins[1][b[1] as usize] += 1;
+            bins[2][b[2] as usize] += 1;
+            bins[3][b[3] as usize] += 1;
+        }
+        #[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
+        let start = x86::reduce(&bins, counts);
+        #[cfg(not(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2")))]
+        let start = 0;
+        for (i, c) in counts.iter_mut().enumerate().skip(start) {
+            *c += u64::from(bins[0][i] + bins[1][i] + bins[2][i] + bins[3][i]);
+        }
+        histogram_u8_scalar(tail, counts);
     }
 }
 
-/// De-interleave 16-bit elements into high-byte and low-byte planes (bit-exact).
-#[inline]
 pub fn split_u16_bytes(src: &[u8], hi: &mut [u8], lo: &mut [u8]) {
-    assert_eq!(src.len(), hi.len() * 2);
     assert_eq!(hi.len(), lo.len());
-    #[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "avx2"))]
-    {
-        // SAFETY: guarded by cfg(target_feature = "avx2") and equal slice bounds.
-        unsafe { split_u16_bytes_avx2(src, hi, lo) };
-    }
-    #[cfg(not(all(feature = "simd", target_arch = "x86_64", target_feature = "avx2")))]
-    {
-        split_u16_bytes_scalar(src, hi, lo);
-    }
+    assert_eq!(src.len(), hi.len() * 2);
+    let i = backend!(split(src, hi, lo));
+    split_u16_bytes_scalar(&src[2 * i..], &mut hi[i..], &mut lo[i..]);
 }
 
-#[inline]
 pub fn split_u16_bytes_scalar(src: &[u8], hi: &mut [u8], lo: &mut [u8]) {
-    for (i, pair) in src.chunks_exact(2).enumerate() {
+    for (i, pair) in src.as_chunks::<2>().0.iter().enumerate() {
         lo[i] = pair[0];
         hi[i] = pair[1];
     }
 }
 
-#[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "avx2"))]
-#[target_feature(enable = "avx2")]
-unsafe fn split_u16_bytes_avx2(src: &[u8], hi: &mut [u8], lo: &mut [u8]) {
-    use core::arch::x86_64::*;
-    let n = hi.len();
-    let mut i = 0usize;
-    let shuffle = _mm256_setr_epi8(
-        0, 2, 4, 6, 8, 10, 12, 14, 1, 3, 5, 7, 9, 11, 13, 15, 0, 2, 4, 6, 8, 10, 12, 14, 1, 3, 5,
-        7, 9, 11, 13, 15,
-    );
-    while i + 16 <= n {
-        let v = _mm256_loadu_si256(src.as_ptr().add(i * 2) as *const __m256i);
-        let p = _mm256_shuffle_epi8(v, shuffle);
-        let lo0 = _mm256_castsi256_si128(p);
-        let hi0 = _mm_unpackhi_epi64(lo0, lo0);
-        let p_hi = _mm256_extracti128_si256::<1>(p);
-        let lo1 = p_hi;
-        let hi1 = _mm_unpackhi_epi64(p_hi, p_hi);
-        let lo_out = _mm_unpacklo_epi64(lo0, lo1);
-        let hi_out = _mm_unpacklo_epi64(hi0, hi1);
-        _mm_storeu_si128(lo.as_mut_ptr().add(i) as *mut __m128i, lo_out);
-        _mm_storeu_si128(hi.as_mut_ptr().add(i) as *mut __m128i, hi_out);
-        i += 16;
-    }
-    if i < n {
-        split_u16_bytes_scalar(&src[i * 2..], &mut hi[i..], &mut lo[i..]);
-    }
-}
-
-/// Re-interleave high-byte and low-byte planes back into little-endian 16-bit elements.
-#[inline]
 pub fn join_u16_bytes(hi: &[u8], lo: &[u8], dst: &mut [u8]) {
     assert_eq!(hi.len(), lo.len());
     assert_eq!(dst.len(), hi.len() * 2);
-    for i in 0..hi.len() {
+    let start = backend!(join(hi, lo, dst));
+    for i in start..hi.len() {
         dst[i * 2] = lo[i];
         dst[i * 2 + 1] = hi[i];
     }
+}
+
+pub(crate) fn butterfly(a: &mut [f32], b: &mut [f32]) {
+    assert_eq!(a.len(), b.len());
+    let start = if a.len() >= 4 {
+        backend!(butterfly(a, b))
+    } else {
+        0
+    };
+    for i in start..a.len() {
+        (a[i], b[i]) = (a[i] + b[i], a[i] - b[i]);
+    }
+}
+
+/// Distances are sums of four exactly representable squared half-integers.
+pub(crate) fn distances(coords: &[&[f32]; 4], center: [f32; 4], d: &mut [f32]) {
+    assert!(coords.iter().all(|c| c.len() >= d.len()));
+    let start = backend!(distances(coords, center, d));
+    for (i, out) in d.iter_mut().enumerate().skip(start) {
+        let mut sum = 0.;
+        for j in 0..4 {
+            let v = coords[j][i] - center[j];
+            sum += v * v;
+        }
+        *out = sum;
+    }
+}
+
+pub(crate) fn crc(crc: u32, data: &[u8]) -> u32 {
+    #[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
+    if available!("sse4.2") {
+        // SAFETY: SSE4.2 detected, kernel uses only bounded, unaligned reads.
+        return unsafe { x86::crc(crc, data) };
+    }
+    #[cfg(all(
+        feature = "simd",
+        target_arch = "aarch64",
+        target_feature = "neon",
+        target_feature = "crc"
+    ))]
+    {
+        return neon::crc(crc, data);
+    }
+    #[cfg(not(all(
+        feature = "simd",
+        target_arch = "aarch64",
+        target_feature = "neon",
+        target_feature = "crc"
+    )))]
+    crate::crc32c::crc32c_update_scalar(crc, data)
+}
+
+pub(crate) fn rans4(
+    states: &mut [u32; 4],
+    slots: &[u32; 4096],
+    lanes: &[&[u8]; 4],
+    cursors: &mut [usize; 4],
+    dst: &mut [u8],
+) -> Result<usize, crate::TensorError> {
+    #[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
+    if available!("sse4.1") {
+        // SAFETY: SSE4.1 detected. Fixed-size state, table and cursor arrays
+        // are disjoint from the destination. Lane accesses are bounds checked.
+        return unsafe { x86::rans4(states, slots, lanes, cursors, dst) };
+    }
+    let _ = (states, slots, lanes, cursors, dst);
+    Ok(0)
+}
+
+pub(crate) fn split_fp8(src: &[u8], exp: &mut [u8], sm: &mut [u8]) -> usize {
+    assert_eq!(exp.len(), src.len().div_ceil(2));
+    assert_eq!(sm.len(), exp.len());
+    #[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
+    if available!("avx512f")
+        && available!("avx512bw")
+        && available!("avx512vl")
+        && available!("gfni")
+    {
+        // SAFETY: GFNI and AVX-512 checked. Separate planes each cover half
+        // the input. The kernel handles complete groups with unaligned I/O.
+        return unsafe { x86::split_fp8(src, exp, sm) };
+    }
+    0
+}
+
+pub(crate) fn join_fp8(exp: &[u8], sm: &[u8], dst: &mut [u8]) -> usize {
+    assert_eq!(exp.len(), dst.len().div_ceil(2));
+    assert_eq!(sm.len(), exp.len());
+    #[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
+    if available!("avx512f")
+        && available!("avx512bw")
+        && available!("avx512vl")
+        && available!("gfni")
+    {
+        // SAFETY: ISA checked. Validated input lengths and exclusive output
+        // guarantee enough space for each unaligned group.
+        return unsafe { x86::join_fp8(exp, sm, dst) };
+    }
+    0
+}
+
+pub(crate) fn unpack_mx(book: &[u16; 256], indices: &[u8], dst: &mut [u8]) -> bool {
+    assert_eq!(dst.len(), indices.len() * 2);
+    assert!(indices.len().is_multiple_of(32));
+    #[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
+    if available!("avx512f") && available!("avx512bw") {
+        // SAFETY: AVX-512BW detected. The table covers every byte index,
+        // disjoint output has 64 bytes per complete 32-index input row.
+        unsafe { x86::unpack_mx(book, indices, dst) };
+        return true;
+    }
+    let _ = book;
+    false
+}
+
+pub(crate) fn split_fp32(src: &[u8], exp: &mut [u8], sm: &mut [u8]) -> usize {
+    assert_eq!(exp.len(), src.len() / 4);
+    assert_eq!(sm.len(), exp.len() * 3);
+    #[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
+    if available!("avx512f") && available!("avx512bw") && available!("avx512vbmi2") {
+        // SAFETY: AVX-512 features checked, separate outputs hold one and
+        // three bytes respectively per input word. All accesses unaligned.
+        return unsafe { x86::split_fp32(src, exp, sm) };
+    }
+    0
+}
+
+pub(crate) fn join_fp32(exp: &[u8], sm: &[u8], dst: &mut [u8]) -> usize {
+    assert_eq!(exp.len(), dst.len() / 4);
+    assert_eq!(sm.len(), exp.len() * 3);
+    #[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
+    if available!("avx512f") && available!("avx512bw") && available!("avx512vbmi2") {
+        // SAFETY: feature checks and plane lengths cover all unaligned
+        // accesses to the two inputs and exclusive destination.
+        return unsafe { x86::join_fp32(exp, sm, dst) };
+    }
+    0
 }

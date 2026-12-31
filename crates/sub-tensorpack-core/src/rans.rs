@@ -32,19 +32,30 @@ pub const TILE_TAG_RANS4: u8 = 2;
 /// Normalized 256-symbol cumulative distribution table for rANS.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RansTable {
-    pub freqs: [u16; 256],
-    pub cum: [u16; 256],
+    freqs: [u16; 256],
+    cum: [u16; 256],
     /// Slot-to-symbol lookup table for `O(1)` decoding.
-    pub slot_to_sym: [u8; PROB_SCALE as usize],
+    slots: alloc::boxed::Box<[u32; 4096]>,
+    reciprocals: [u64; 256],
 }
 
 impl RansTable {
+    pub fn freqs(&self) -> &[u16; 256] {
+        &self.freqs
+    }
+    pub fn cum(&self) -> &[u16; 256] {
+        &self.cum
+    }
+    pub fn symbols(&self) -> impl Iterator<Item = u8> + '_ {
+        self.slots.iter().map(|&v| v as u8)
+    }
+
     /// Build a normalized frequency table from raw symbol counts.
     ///
     /// Every symbol with `count > 0` receives at least frequency `1`, and the table sums
     /// to exactly [`PROB_SCALE`] (`4096`).
     pub fn from_counts(counts: &[u64; 256]) -> Self {
-        let total: u64 = counts.iter().sum();
+        let total: u128 = counts.iter().map(|&v| u128::from(v)).sum();
         let mut freqs = [0u16; 256];
         if total == 0 {
             freqs[0] = PROB_SCALE as u16;
@@ -56,7 +67,7 @@ impl RansTable {
         for s in 0..256 {
             if counts[s] > 0 {
                 present += 1;
-                let scaled = ((counts[s] as u128 * PROB_SCALE as u128) / total as u128) as u32;
+                let scaled = ((counts[s] as u128 * PROB_SCALE as u128) / total) as u32;
                 let f = scaled.max(1);
                 freqs[s] = f as u16;
                 sum += f;
@@ -98,7 +109,8 @@ impl RansTable {
     /// Build a table directly from 256 `u16` frequencies summing to [`PROB_SCALE`].
     pub fn from_freqs(freqs: [u16; 256]) -> Result<Self, TensorError> {
         let mut cum = [0u16; 256];
-        let mut slot_to_sym = [0u8; PROB_SCALE as usize];
+        let mut slots = alloc::boxed::Box::new([0u32; 4096]);
+        let mut reciprocals = [0; 256];
         let mut acc = 0u32;
         for s in 0..256 {
             let f = freqs[s] as u32;
@@ -107,8 +119,12 @@ impl RansTable {
             if end > PROB_SCALE {
                 return Err(TensorError::CorruptStream);
             }
+            if f != 0 {
+                reciprocals[s] = (1u64 << 43).div_ceil(f.into());
+            }
+            // One lookup returns frequency minus one, residual and symbol.
             for slot in acc..end {
-                slot_to_sym[slot as usize] = s as u8;
+                slots[slot as usize] = ((f - 1) << 20) | ((slot - acc) << 8) | s as u32;
             }
             acc = end;
         }
@@ -118,13 +134,14 @@ impl RansTable {
         Ok(Self {
             freqs,
             cum,
-            slot_to_sym,
+            slots,
+            reciprocals,
         })
     }
 
     /// Compute zero-order empirical Shannon entropy in bits per byte from `counts`.
     pub fn shannon_entropy_bpb(counts: &[u64; 256]) -> f64 {
-        let total: u64 = counts.iter().sum();
+        let total: u128 = counts.iter().map(|&v| u128::from(v)).sum();
         if total == 0 {
             return 0.0;
         }
@@ -169,6 +186,17 @@ impl RansTable {
 /// Encode `input` using [`TILE_TAG_RAW`], [`TILE_TAG_CONST`], or [`TILE_TAG_RANS4`],
 /// picking whichever representation produces the fewest bytes.
 pub fn encode_block(input: &[u8], table: &RansTable, out: &mut Vec<u8>) {
+    encode_reusing(input, table, out, &mut Default::default());
+}
+
+pub(crate) type Lanes = [Vec<u8>; RANS_LANES];
+
+pub(crate) fn encode_reusing(
+    input: &[u8],
+    table: &RansTable,
+    out: &mut Vec<u8>,
+    lane_rev: &mut Lanes,
+) {
     if input.is_empty() {
         out.push(TILE_TAG_RAW);
         return;
@@ -181,32 +209,35 @@ pub fn encode_block(input: &[u8], table: &RansTable, out: &mut Vec<u8>) {
     }
 
     let mut states = [RANS_L; RANS_LANES];
-    let mut lane_rev: [Vec<u8>; RANS_LANES] = [
-        Vec::with_capacity(input.len() / 4 + 8),
-        Vec::with_capacity(input.len() / 4 + 8),
-        Vec::with_capacity(input.len() / 4 + 8),
-        Vec::with_capacity(input.len() / 4 + 8),
-    ];
-
+    for lane in lane_rev.iter_mut() {
+        lane.clear();
+    }
     let mut valid_table = true;
-    for i in (0..input.len()).rev() {
-        let sym = input[i] as usize;
-        let freq = table.freqs[sym] as u32;
-        if freq == 0 {
-            valid_table = false;
+    // Each group advances four independent states. Lanes run backwards,
+    // but their relative order within a group does not affect the bitstream.
+    for group in input.chunks(4).rev() {
+        for (lane, &byte) in group.iter().enumerate() {
+            let sym = byte as usize;
+            let freq = u32::from(table.freqs[sym]);
+            if freq == 0 {
+                valid_table = false;
+                break;
+            }
+            let mut x = states[lane];
+            let limit = freq << 19;
+            while x >= limit {
+                lane_rev[lane].push(x as u8);
+                x >>= 8;
+            }
+            // x < f * 2^19. Rounding the reciprocal up adds < 2^-12
+            // to x/f, less than the smallest nonzero gap 1/f. Product < 2^63.
+            let q = ((u64::from(x) * table.reciprocals[sym]) >> 43) as u32;
+            states[lane] = x + q * (PROB_SCALE - freq) + u32::from(table.cum[sym]);
+        }
+        if !valid_table {
             break;
         }
-        let cum = table.cum[sym] as u32;
-        let lane = i & 3;
-        let x_max = ((RANS_L >> SCALE_BITS) << 8) * freq;
-        let mut x = states[lane];
-        while x >= x_max {
-            lane_rev[lane].push((x & 0xFF) as u8);
-            x >>= 8;
-        }
-        states[lane] = ((x / freq) << SCALE_BITS) + (x % freq) + cum;
     }
-
     let rans_len = 1 + 16 + 16 + lane_rev.iter().map(|v| v.len()).sum::<usize>();
     let raw_len = 1 + input.len();
     if !valid_table || rans_len >= raw_len {
@@ -219,13 +250,12 @@ pub fn encode_block(input: &[u8], table: &RansTable, out: &mut Vec<u8>) {
     for &st in &states {
         out.extend_from_slice(&st.to_le_bytes());
     }
-    for lv in &lane_rev {
+    for lv in lane_rev.iter() {
         out.extend_from_slice(&(lv.len() as u32).to_le_bytes());
     }
-    for lv in &lane_rev {
-        for &b in lv.iter().rev() {
-            out.push(b);
-        }
+    for lv in lane_rev {
+        lv.reverse();
+        out.extend_from_slice(lv);
     }
 }
 
@@ -282,55 +312,22 @@ pub fn decode_block(src: &[u8], table: &RansTable, dst: &mut [u8]) -> Result<usi
                 pos = end;
             }
             let mut cursors = [0usize; RANS_LANES];
-            let mask = PROB_SCALE - 1;
-            let mut i = 0usize;
-            let chunks = dst.len() / 4;
-            for _ in 0..chunks {
-                for l in 0..RANS_LANES {
-                    let mut x = states[l];
-                    let slot = (x & mask) as usize;
-                    let sym = table.slot_to_sym[slot];
-                    let freq = table.freqs[sym as usize] as u32;
-                    let cum = table.cum[sym as usize] as u32;
-                    if freq == 0 {
-                        return Err(TensorError::CorruptStream);
+            let done = simd::rans4(&mut states, &table.slots, &lane_slices, &mut cursors, dst)?;
+            for group in dst[done..].chunks_mut(4) {
+                for (lane, out) in group.iter_mut().enumerate() {
+                    let x = states[lane];
+                    let entry = table.slots[(x & 4095) as usize];
+                    *out = entry as u8;
+                    let mut next = ((entry >> 20) + 1) * (x >> 12) + ((entry >> 8) & 4095);
+                    while next < RANS_L {
+                        let b = lane_slices[lane]
+                            .get(cursors[lane])
+                            .ok_or(TensorError::CorruptStream)?;
+                        next = (next << 8) | u32::from(*b);
+                        cursors[lane] += 1;
                     }
-                    dst[i + l] = sym;
-                    x = freq * (x >> SCALE_BITS) + (slot as u32) - cum;
-                    while x < RANS_L {
-                        let c = cursors[l];
-                        if c >= lens[l] {
-                            return Err(TensorError::CorruptStream);
-                        }
-                        x = (x << 8) | (lane_slices[l][c] as u32);
-                        cursors[l] = c + 1;
-                    }
-                    states[l] = x;
+                    states[lane] = next;
                 }
-                i += 4;
-            }
-            while i < dst.len() {
-                let l = i & 3;
-                let mut x = states[l];
-                let slot = (x & mask) as usize;
-                let sym = table.slot_to_sym[slot];
-                let freq = table.freqs[sym as usize] as u32;
-                let cum = table.cum[sym as usize] as u32;
-                if freq == 0 {
-                    return Err(TensorError::CorruptStream);
-                }
-                dst[i] = sym;
-                x = freq * (x >> SCALE_BITS) + (slot as u32) - cum;
-                while x < RANS_L {
-                    let c = cursors[l];
-                    if c >= lens[l] {
-                        return Err(TensorError::CorruptStream);
-                    }
-                    x = (x << 8) | (lane_slices[l][c] as u32);
-                    cursors[l] = c + 1;
-                }
-                states[l] = x;
-                i += 1;
             }
             // Verify states returned to RANS_L and every lane byte was consumed cleanly.
             for l in 0..RANS_LANES {

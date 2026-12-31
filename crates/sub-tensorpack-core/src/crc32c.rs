@@ -26,7 +26,11 @@ static CRC32C_TABLE: [u32; 256] = make_table();
 
 /// Update a running CRC32C value with `bytes`.
 #[inline]
-pub fn crc32c_update(mut crc: u32, bytes: &[u8]) -> u32 {
+pub fn crc32c_update(crc: u32, bytes: &[u8]) -> u32 {
+    crate::simd::crc(crc, bytes)
+}
+
+pub fn crc32c_update_scalar(mut crc: u32, bytes: &[u8]) -> u32 {
     crc = !crc;
     for &b in bytes {
         let idx = ((crc ^ (b as u32)) & 0xFF) as usize;

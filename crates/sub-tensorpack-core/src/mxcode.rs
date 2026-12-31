@@ -129,7 +129,7 @@ pub(crate) fn pack_exact(
     }
     let mut seen = [0u64; 1024];
     let mut distinct = 0;
-    for pair in data.chunks_exact(2) {
+    for pair in data.as_chunks::<2>().0 {
         let v = u16::from_le_bytes([pair[0], pair[1]]) as usize;
         let bit = 1u64 << (v % 64);
         if seen[v / 64] & bit == 0 {
@@ -183,94 +183,77 @@ pub fn pack_mxcode_qblock(
         return Err(TensorError::OutputTooSmall);
     }
 
-    let nvec = rows * 32;
-    let mut vecs = [0u16; 128 * 32];
-    for i in 0..nvec {
-        vecs[i] = u16::from_le_bytes([data[i * 2], data[i * 2 + 1]]);
+    // First-seen order is significant for ties. A 16-bit direct index
+    // also lets each distinct vector share its final centroid assignment.
+    let mut index = alloc::vec![u16::MAX;1<<16];
+    let mut unique = alloc::vec::Vec::with_capacity(rows * 32);
+    let mut counts = [0u16; 128 * 32];
+    for pair in data.as_chunks::<2>().0 {
+        let v = u16::from_le_bytes([pair[0], pair[1]]);
+        let id = &mut index[v as usize];
+        if *id == u16::MAX {
+            *id = unique.len() as u16;
+            unique.push(v);
+        }
+        counts[*id as usize] += 1;
     }
-
-    // Build deterministic 256-entry codebook via farthest-first selection over unique vectors.
+    let n = unique.len();
     let mut codebook = [0u16; MXCODE_CODEBOOK_LEN];
-    let mut unique = [0u16; 128 * 32];
-    let mut unique_cnt = [0u32; 128 * 32];
-    let mut n_unique = 0usize;
-    for &v in &vecs[..nvec] {
-        let mut found = None;
-        for (idx, &u) in unique[..n_unique].iter().enumerate() {
-            if u == v {
-                found = Some(idx);
-                break;
-            }
+    let mut labels = alloc::vec![0u8;n];
+    if n <= codebook.len() {
+        codebook[..n].copy_from_slice(&unique);
+        for (i, label) in labels.iter_mut().enumerate() {
+            *label = i as u8;
         }
-        if let Some(idx) = found {
-            unique_cnt[idx] += 1;
-        } else {
-            unique[n_unique] = v;
-            unique_cnt[n_unique] = 1;
-            n_unique += 1;
-        }
-    }
-
-    if n_unique <= MXCODE_CODEBOOK_LEN {
-        codebook[..n_unique].copy_from_slice(&unique[..n_unique]);
     } else {
-        // Pick the most frequent unique vector as centroid 0.
-        let mut best = 0usize;
-        for i in 1..n_unique {
-            if unique_cnt[i] > unique_cnt[best] {
+        let planes: [alloc::vec::Vec<f32>; 4] =
+            core::array::from_fn(|j| unique.iter().map(|&v| component(v, j)).collect());
+        let refs = planes.each_ref().map(|p| p.as_slice());
+        let mut nearest = alloc::vec![f32::MAX;n];
+        let mut dist = alloc::vec![0.;n];
+        let mut best = 0;
+        for i in 1..n {
+            if counts[i] > counts[best] {
                 best = i;
             }
         }
-        codebook[0] = unique[best];
-        let mut min_dist = [f32::MAX; 128 * 32];
-        for i in 0..n_unique {
-            min_dist[i] = vec_dist2(unique[i], codebook[0]);
-        }
-        for slot in codebook.iter_mut().skip(1) {
-            let mut far = 0usize;
-            let mut far_score = -1.0f32;
-            for i in 0..n_unique {
-                let score = min_dist[i] * (unique_cnt[i] as f32);
-                if score > far_score {
-                    far_score = score;
-                    far = i;
+        for (slot, word) in codebook.iter_mut().enumerate() {
+            *word = unique[best];
+            let center = core::array::from_fn(|j| planes[j][best]);
+            crate::simd::distances(&refs, center, &mut dist);
+            let mut max_score = -1.;
+            for i in 0..n {
+                if dist[i] < nearest[i] {
+                    nearest[i] = dist[i];
+                    labels[i] = slot as u8;
                 }
-            }
-            let chosen = unique[far];
-            *slot = chosen;
-            for i in 0..n_unique {
-                let d = vec_dist2(unique[i], chosen);
-                if d < min_dist[i] {
-                    min_dist[i] = d;
+                let score = nearest[i] * f32::from(counts[i]);
+                if score > max_score {
+                    max_score = score;
+                    best = i;
                 }
             }
         }
+        // Exact bit matches take precedence over equal distances (+0/-0).
+        // Reverse traversal preserves the first slot on repeated centroids.
+        for (slot, &word) in codebook.iter().enumerate().rev() {
+            labels[index[word as usize] as usize] = slot as u8;
+        }
     }
-
-    // Write codebook[256] (512 B little-endian).
-    for (c, &w) in codebook.iter().enumerate() {
-        out[c * 2..c * 2 + 2].copy_from_slice(&w.to_le_bytes());
+    for (dst, word) in out.as_chunks_mut::<2>().0.iter_mut().zip(codebook) {
+        dst.copy_from_slice(&word.to_le_bytes());
     }
-
-    // Write MMA t4-interleaved indices[rows][32].
     let idx_base = MXCODE_CODEBOOK_BYTES;
-    for r in 0..rows {
-        for (slot, &src_col) in MMA_T4_PERM.iter().enumerate() {
-            let v = vecs[r * 32 + src_col as usize];
-            let mut best_c = 0u8;
-            let mut best_d = f32::MAX;
-            for (c, &cw) in codebook.iter().enumerate() {
-                if cw == v {
-                    best_c = c as u8;
-                    break;
-                }
-                let d = vec_dist2(v, cw);
-                if d < best_d {
-                    best_d = d;
-                    best_c = c as u8;
-                }
-            }
-            out[idx_base + r * 32 + slot] = best_c;
+    for (src, dst) in data
+        .as_chunks::<64>()
+        .0
+        .iter()
+        .zip(out[idx_base..].as_chunks_mut::<32>().0)
+    {
+        for (slot, &col) in MMA_T4_PERM.iter().enumerate() {
+            let k = col as usize * 2;
+            let v = u16::from_le_bytes([src[k], src[k + 1]]);
+            dst[slot] = labels[index[v as usize] as usize];
         }
     }
 
@@ -317,16 +300,17 @@ pub fn unpack_mxcode_qblock(
     }
 
     let idx_base = MXCODE_CODEBOOK_BYTES;
-    for r in 0..rows {
-        for (slot, &dst_col) in MMA_T4_PERM.iter().enumerate() {
-            let ci = qblock[idx_base + r * 32 + slot] as usize;
-            let word = codebook[ci].to_le_bytes();
-            let dst = r * MXCODE_ROW_DATA_BYTES + (dst_col as usize) * 2;
-            out_data[dst] = word[0];
-            out_data[dst + 1] = word[1];
+    if !crate::simd::unpack_mx(&codebook, &qblock[idx_base..idx_base + rows * 32], out_data) {
+        for r in 0..rows {
+            for (slot, &dst_col) in MMA_T4_PERM.iter().enumerate() {
+                let ci = qblock[idx_base + r * 32 + slot] as usize;
+                let word = codebook[ci].to_le_bytes();
+                let dst = r * MXCODE_ROW_DATA_BYTES + (dst_col as usize) * 2;
+                out_data[dst] = word[0];
+                out_data[dst + 1] = word[1];
+            }
         }
     }
-
     let scale_base = idx_base + rows * 32;
     if cfg.is_postscale() {
         let shared = qblock[scale_base];
@@ -404,13 +388,6 @@ pub const fn mxcode_flags(cfg: MxCodeCfg, prescale_plus: bool) -> u8 {
 }
 
 #[inline]
-fn vec_dist2(a: u16, b: u16) -> f32 {
-    let mut d2 = 0.0f32;
-    for shift in [0u32, 4, 8, 12] {
-        let va = E2M1_LUT[((a >> shift) & 0x0F) as usize];
-        let vb = E2M1_LUT[((b >> shift) & 0x0F) as usize];
-        let diff = va - vb;
-        d2 += diff * diff;
-    }
-    d2
+fn component(v: u16, j: usize) -> f32 {
+    E2M1_LUT[((v >> (4 * j)) & 15) as usize]
 }

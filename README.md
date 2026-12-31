@@ -17,6 +17,23 @@ Pure-Rust `#![no_std]` + `alloc` codec for neural-network weight tensors, checkp
 - `crates/sub-tensorpack-ffi`: C99 FFI (`libsub_tensorpack.so.0`, `sub_tensorpack.h`, `sub-tensorpack.pc`).
 - `crates/sub-tensorpack-wasm`: `wasm-bindgen` bindings for `wasm32-unknown-unknown`.
 
+## Acceleration and benchmarks
+
+Rust 1.89 or newer is required for stable AVX-512 intrinsics. The CLI enables
+`std` and `simd` by default. On x86-64, runtime dispatch selects SSE2, SSE4.1,
+SSE4.2 with optional PCLMULQDQ, AVX2, AVX-512 and GFNI per kernel. Without
+`std`, the target features determine dispatch. AArch64 uses NEON with optional
+CRC instructions. WASM uses SIMD128 when enabled. The scalar core forbids unsafe code.
+
+Run `sub-tensorpack bench --json` for all workloads. Add `--baseline` for the
+v0.1.0 workload and metric set. GB/s counts raw bytes. The MX unpack case
+uses one repeated vector and the separate pack case uses diverse vectors.
+The 4-bit Turbo case reports mean squared error per coordinate.
+
+GPU upload verifies each tile CRC and validates entropy streams on the CPU
+before asynchronous dispatch. GPU decode accepts equal-sized Mode 0 tiles.
+Set `STN_TEST_VULKAN=1` to run the GPU read-back test on a fallback Vulkan adapter.
+
 ## Build and Test
 
 ```sh
