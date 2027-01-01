@@ -22,4 +22,4 @@ gpu = ["dep:sub-tensorpack-wgpu"]
 
 [dependencies]
 sub-tensorpack-core = { path = "../sub-tensorpack-core", features = ["std"] }
-sub-tensorpack-wgpu = { version = "0.2.0", path = "../sub-tensorpack-wgpu", optional = true }
+sub-tensorpack-wgpu = { version = "0.3.0", path = "../sub-tensorpack-wgpu", optional = true }

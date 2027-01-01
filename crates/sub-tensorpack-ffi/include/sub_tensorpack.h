@@ -8,7 +8,7 @@
 extern "C" {
 #endif
 
-#define SUB_TENSORPACK_VERSION_STRING "0.2.0"
+#define SUB_TENSORPACK_VERSION_STRING "0.3.0"
 
 #define SUB_TENSORPACK_OK 0
 #define SUB_TENSORPACK_ERR_NULL 1

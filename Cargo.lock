@@ -719,7 +719,7 @@ dependencies = [
 
 [[package]]
 name = "sub-tensorpack-cli"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "sub-tensorpack-core",
  "sub-tensorpack-wgpu",
@@ -727,21 +727,21 @@ dependencies = [
 
 [[package]]
 name = "sub-tensorpack-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "libm",
 ]
 
 [[package]]
 name = "sub-tensorpack-ffi"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "sub-tensorpack-core",
 ]
 
 [[package]]
 name = "sub-tensorpack-wasm"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "sub-tensorpack-core",
  "wasm-bindgen",
@@ -749,7 +749,7 @@ dependencies = [
 
 [[package]]
 name = "sub-tensorpack-wgpu"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "bytemuck",
  "naga",
