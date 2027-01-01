@@ -1,8 +1,9 @@
 use sub_tensorpack_core::{
-    decode_tensor, decode_tile_into, encode_tensor, extract_tile_raw, read_header,
+    decode_tensor, decode_tile_into, decode_with_limits, encode_tensor, extract_tile_raw,
+    read_header,
     synth::{synth_bf16_weights, synth_fp8_e4m3, synth_mxfp4_with_scales},
-    CodecMode, EncodeOptions, TensorDtype, TensorError, TensorSpec, HEADER_BYTES, MAX_RAW_BYTES,
-    MAX_TABLE_BYTES, TILE_INDEX_ENTRY_BYTES,
+    CodecMode, DecodeLimits, EncodeOptions, TensorDtype, TensorError, TensorSpec, HEADER_BYTES,
+    MAX_RAW_BYTES, MAX_TABLE_BYTES, TILE_INDEX_ENTRY_BYTES,
 };
 
 #[test]
@@ -348,4 +349,46 @@ fn tile_allocation_is_bounded_and_tables_are_exact() {
         h.raw_byte_len = 65535 * 65535u64;
     });
     assert_eq!(decode_tile(&bad, 0), Err(TensorError::LimitExceeded));
+}
+
+#[test]
+fn decode_budgets_reject_large_declared_tensor_before_allocation() {
+    let spec = TensorSpec::matrix(TensorDtype::Int8, 1, 1);
+    let opts = EncodeOptions {
+        codec_mode: CodecMode::LosslessRansTile,
+        ..EncodeOptions::default()
+    };
+    let enc = encode_tensor(&spec, &[9], &opts).unwrap();
+    let declared = 1024 * 65535u64;
+    let crafted = with_header(&enc, |h| {
+        h.dims = [1, 1, 1024, 65535];
+        h.tile_m = 1024;
+        h.tile_k = 65535;
+        h.raw_byte_len = declared;
+    });
+    assert!(read_header(&crafted).is_ok());
+
+    let per_tensor = DecodeLimits {
+        max_tensor_bytes: 1024,
+        max_total_output_bytes: declared,
+    };
+    assert_eq!(
+        decode_with_limits(&crafted, &per_tensor),
+        Err(TensorError::OutputBudgetExceeded {
+            requested: declared,
+            limit: 1024,
+        })
+    );
+
+    let total = DecodeLimits {
+        max_tensor_bytes: declared,
+        max_total_output_bytes: 1024,
+    };
+    assert_eq!(
+        decode_with_limits(&crafted, &total),
+        Err(TensorError::OutputBudgetExceeded {
+            requested: declared,
+            limit: 1024,
+        })
+    );
 }

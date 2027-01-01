@@ -25,6 +25,10 @@ pub enum TensorError {
     InvalidShape,
     /// Declared size exceeds an allocation-bomb guard or overflows integer bounds.
     LimitExceeded,
+    /// Decoded output would exceed the configured byte budget.
+    OutputBudgetExceeded { requested: u64, limit: u64 },
+    /// Memory for a requested buffer could not be reserved.
+    AllocationFailed,
     /// Requested tile index is out of range.
     TileOutOfRange(u32),
     /// Output buffer supplied by the caller is too small.
@@ -50,6 +54,11 @@ impl fmt::Display for TensorError {
             Self::TileCrcMismatch(i) => write!(f, "tile {i} CRC32C mismatch"),
             Self::InvalidShape => write!(f, "invalid tensor or tile shape"),
             Self::LimitExceeded => write!(f, "size limit exceeded or integer overflow"),
+            Self::OutputBudgetExceeded { requested, limit } => write!(
+                f,
+                "decoded output of {requested} bytes exceeds the {limit}-byte budget"
+            ),
+            Self::AllocationFailed => write!(f, "buffer allocation failed"),
             Self::TileOutOfRange(i) => write!(f, "tile index {i} out of range"),
             Self::OutputTooSmall => write!(f, "output buffer too small"),
             Self::LengthMismatch => write!(f, "input byte length does not match shape"),

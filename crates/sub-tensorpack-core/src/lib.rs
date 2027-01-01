@@ -21,8 +21,8 @@ pub mod synth;
 pub mod turboquant;
 
 pub use codec::{
-    decode_tensor, decode_tile, decode_tile_into, encode_tensor, extract_tile_raw, read_header,
-    read_tile_entry, EncodeOptions,
+    decode_tensor, decode_tile, decode_tile_into, decode_with_limits, encode_tensor,
+    extract_tile_raw, read_header, read_tile_entry, DecodeLimits, EncodeOptions,
 };
 pub use crc32c::{crc32c, crc32c_update};
 pub use error::TensorError;
