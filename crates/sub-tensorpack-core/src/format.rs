@@ -338,6 +338,11 @@ impl StnHeader {
                 }
             }
             CodecMode::LosslessRansTile | CodecMode::ExpMantSplit => {
+                const MX_ONLY_FLAGS: u8 =
+                    FLAG_PRESCALE | FLAG_POSTSCALE | FLAG_PRESCALE_PLUS | FLAG_HAS_LUT_BLOB;
+                if (self.flags & MX_ONLY_FLAGS) != 0 {
+                    return Err(TensorError::InvalidShape);
+                }
                 let planes = if self.codec_mode == CodecMode::ExpMantSplit {
                     crate::plane_count_for(self.dtype, spec.has_aux_scales)
                 } else {

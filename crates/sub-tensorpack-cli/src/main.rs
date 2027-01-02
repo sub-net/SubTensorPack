@@ -1,10 +1,73 @@
 //! Command-line tool for `SubTensorPack` (`pack`, `unpack`, `info`, `verify`, `bench`).
 
 use std::env;
+use std::ffi::OsString;
 use std::fs;
 use std::hint::black_box;
+use std::io::{Read, Write};
+use std::path::Path;
 use std::process::ExitCode;
-use std::time::Instant;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+const MAX_CLI_INPUT_BYTES: usize = 1024 * 1024 * 1024;
+
+fn read_bounded(path: &str, limit: usize) -> Result<Vec<u8>, String> {
+    let mut bytes = Vec::new();
+    let max_read = (limit as u64).saturating_add(1);
+    fs::File::open(path)
+        .and_then(|f| f.take(max_read).read_to_end(&mut bytes))
+        .map_err(|e| format!("read {path}: {e}"))?;
+    if bytes.len() > limit {
+        return Err(format!("input too large (exceeds {limit} bytes)"));
+    }
+    Ok(bytes)
+}
+
+fn write_atomic(path: &str, bytes: &[u8]) -> Result<(), String> {
+    let dest = Path::new(path);
+    let parent = dest
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let name = dest
+        .file_name()
+        .ok_or_else(|| format!("invalid output path: {path}"))?;
+    let pid = std::process::id();
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let mut tmp_path = None;
+    let mut file = None;
+    for attempt in 0..16u32 {
+        let mut tmp_name = OsString::from(".");
+        tmp_name.push(name);
+        tmp_name.push(format!(".{pid}.{nanos}.{attempt}.tmp"));
+        let candidate = parent.join(tmp_name);
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(f) => {
+                tmp_path = Some(candidate);
+                file = Some(f);
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("create temp file for {path}: {e}")),
+        }
+    }
+    let tmp = tmp_path.ok_or_else(|| format!("could not create unique temp file for {path}"))?;
+    let mut f = file.ok_or_else(|| format!("could not open temp file for {path}"))?;
+    let io_res = f.write_all(bytes).and_then(|()| f.sync_all());
+    drop(f);
+    if let Err(e) = io_res.and_then(|()| fs::rename(&tmp, dest)) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("write {path}: {e}"));
+    }
+    Ok(())
+}
 
 use sub_tensorpack_core::{
     decode_tensor, encode_tensor, pack_mxcode_qblock, read_header,
@@ -125,7 +188,7 @@ fn cmd_pack(args: &[String]) -> Result<(), String> {
     } else {
         let in_path = parse_flag(args, "--input").ok_or("missing --input or --synthetic")?;
         let dtype = parse_dtype(parse_flag(args, "--dtype").unwrap_or("bf16"))?;
-        let raw = fs::read(in_path).map_err(|e| format!("read {in_path}: {e}"))?;
+        let raw = read_bounded(in_path, MAX_CLI_INPUT_BYTES)?;
         let spec = TensorSpec::matrix(dtype, rows, cols);
         let opts = EncodeOptions {
             codec_mode: mode,
@@ -137,7 +200,7 @@ fn cmd_pack(args: &[String]) -> Result<(), String> {
     };
 
     let encoded = encode_tensor(&spec, &raw, &opts).map_err(|e| e.to_string())?;
-    fs::write(out_path, &encoded).map_err(|e| format!("write {out_path}: {e}"))?;
+    write_atomic(out_path, &encoded)?;
     println!(
         "packed {} bytes -> {} bytes ({:.2}x)",
         raw.len(),
@@ -150,16 +213,16 @@ fn cmd_pack(args: &[String]) -> Result<(), String> {
 fn cmd_unpack(args: &[String]) -> Result<(), String> {
     let in_path = parse_flag(args, "--input").ok_or("missing --input")?;
     let out_path = parse_flag(args, "--output").ok_or("missing --output")?;
-    let stn = fs::read(in_path).map_err(|e| format!("read {in_path}: {e}"))?;
+    let stn = read_bounded(in_path, MAX_CLI_INPUT_BYTES)?;
     let raw = decode_tensor(&stn).map_err(|e| e.to_string())?;
-    fs::write(out_path, &raw).map_err(|e| format!("write {out_path}: {e}"))?;
+    write_atomic(out_path, &raw)?;
     println!("unpacked {} bytes -> {} bytes", stn.len(), raw.len());
     Ok(())
 }
 
 fn cmd_info(args: &[String]) -> Result<(), String> {
     let in_path = parse_flag(args, "--input").ok_or("missing --input")?;
-    let stn = fs::read(in_path).map_err(|e| format!("read {in_path}: {e}"))?;
+    let stn = read_bounded(in_path, MAX_CLI_INPUT_BYTES)?;
     let hdr = read_header(&stn).map_err(|e| e.to_string())?;
     if has_flag(args, "--json") {
         println!(
@@ -197,7 +260,7 @@ fn cmd_info(args: &[String]) -> Result<(), String> {
 
 fn cmd_verify(args: &[String]) -> Result<(), String> {
     let in_path = parse_flag(args, "--input").ok_or("missing --input")?;
-    let stn = fs::read(in_path).map_err(|e| format!("read {in_path}: {e}"))?;
+    let stn = read_bounded(in_path, MAX_CLI_INPUT_BYTES)?;
     let decoded = decode_tensor(&stn).map_err(|e| e.to_string())?;
     println!("verify OK: {} raw bytes verified", decoded.len());
     Ok(())

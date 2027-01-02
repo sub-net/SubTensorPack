@@ -677,16 +677,26 @@ fn encode_turbo_tensor(
         return Err(TensorError::InvalidArgument);
     }
     let dim = spec.dims[3] as usize;
-    let n_vecs = (spec.dims[0] as usize) * (spec.dims[1] as usize) * (spec.dims[2] as usize);
-    if n_vecs > crate::MAX_TILES as usize || dim > u16::MAX as usize {
+    let n_vecs_u64 = u64::from(spec.dims[0])
+        .checked_mul(u64::from(spec.dims[1]))
+        .and_then(|v| v.checked_mul(u64::from(spec.dims[2])))
+        .ok_or(TensorError::LimitExceeded)?;
+    if n_vecs_u64 > u64::from(crate::MAX_TILES) || dim > u16::MAX as usize {
         return Err(TensorError::LimitExceeded);
     }
+    let n_vecs = n_vecs_u64 as usize;
     let enc_len = fast_turboquant_encoded_len(dim, opts.turbo_bits)?;
+    let payload_bytes = n_vecs_u64
+        .checked_mul(enc_len as u64)
+        .ok_or(TensorError::LimitExceeded)?;
+    if payload_bytes > crate::MAX_RAW_BYTES {
+        return Err(TensorError::LimitExceeded);
+    }
     let mut table_bytes = zeroed(9)?;
     table_bytes[0] = opts.turbo_bits;
     table_bytes[1..9].copy_from_slice(&opts.turbo_seed.to_le_bytes());
 
-    let mut payload = zeroed((n_vecs * enc_len) as u64)?;
+    let mut payload = zeroed(payload_bytes)?;
     let mut entries = reserved_vec(n_vecs)?;
     let mut work = Vec::new();
     let mut row_f32 = reserved_vec(dim)?;
